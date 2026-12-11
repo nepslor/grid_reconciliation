@@ -1,0 +1,9 @@
+.venv
+__pycache__/
+.DS_Store
+.idea/
+# data (rebuilt by scripts/get_data.sh) and outputs
+/data
+/data-*
+/external/
+exp/results*/

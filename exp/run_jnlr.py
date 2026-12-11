@@ -1,0 +1,262 @@
+"""Partial observability with JNLR: exact nonlinear projection and a CRPS-trained projection map.
+
+Same setting, forecasts and samples as run_pobs.py (50% meters, transformer P/Q, PMUs at 20% buses).
+Arms (common random numbers; every arm ends with the exact numpy power flow for the voltages):
+  B1   bottom-up, Gaussian marginals + LW correlation                      (as run_pobs)
+  B2   bottom-up, QR marginals + Gaussian copula                           (as run_pobs)
+  R3a  weighted LS projection, power flow linearised at the forecast mean  (as run_pobs)
+  R3e  the same weighted projection solved exactly on the nonlinear power-flow manifold with
+       jnlr.reconcile.make_solver (standardised coordinates, so W = I and the damping is negligible)
+  R3c  learned projection: a jnlr ManifoldMap variant (CRPSManifoldMap) whose latent coordinates are
+       all load injections and whose decoder is the JAX power flow. Input: the joint sample, the point
+       forecast and the time of day; output: a correction to R3a's injections (zero at initialisation,
+       so it starts exactly at R3a). Trained per fold to minimise the CRPS of |V| at all buses on the
+       honest (inner-fold) forecasts of the training days, early-stopped on held-out training days.
+"""
+import argparse
+import time
+from pathlib import Path
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import optax
+import pandas as pd
+from jnlr.learn.manifold_map import ManifoldMap, _make_residual_network
+from jnlr.reconcile import make_solver
+from scipy.stats import norm
+
+import run_arms as ra
+from jax_pf import JaxFeeder
+from run_arms import SPD, N_BLOCK, block_of, point_forecast, emp_quantile, crps_samples, energy_score, variogram_score
+from run_arms2 import fit_qr, predict_qr, qf_eval
+from run_arms3 import fit_honest, chol, qloss, QL, corr_lw
+from run_pobs import setup, expand, lin_rows, build_H, gains
+
+ARMS = ["B1", "B2", "R3a", "R3e", "R3c"]
+
+
+def jcrps(V, y):
+    """V: (B, S, n), y: (B, n) -> mean CRPS (sorted-sample formula, as crps_samples)."""
+    S = V.shape[1]
+    Vs = jnp.sort(V, axis=1)
+    i = jnp.arange(1, S + 1)[None, :, None]
+    return (jnp.abs(Vs - y[:, None]).mean(1) - ((2 * i - S - 1) * Vs).sum(1) / S ** 2).mean()
+
+
+class CRPSManifoldMap(ManifoldMap):
+    """ManifoldMap variant: decoder = power flow from latent injections; the network sees context features
+    beyond the ambient point and corrects a given coordinate guess; trained on the CRPS of decoded
+    quantities against realisations (the base class only offers squared-distance objectives)."""
+
+    def __init__(self, decoder, feat_dim, intrinsic_dim, coord_scale, hidden_sizes=(128, 128), key=0):
+        self.decoder = decoder
+        self.input_dim, self.intrinsic_dim = feat_dim, intrinsic_dim
+        self.coord_scale = jnp.asarray(coord_scale)
+        self._network = _make_residual_network(tuple(hidden_sizes), intrinsic_dim)
+        self.key, k0 = jax.random.split(jax.random.key(key))
+        self.params = self._network.init(k0, jnp.zeros((feat_dim,)))["params"]
+        self.loss_history = jnp.empty((0,))
+
+    def coords(self, params, feat, guess):
+        return guess + self.coord_scale * self._network.apply({"params": params}, feat)
+
+    def predict_coords(self, feat, guess):
+        return np.asarray(jax.vmap(self.coords, in_axes=(None, 0, 0))(self.params, jnp.asarray(feat), jnp.asarray(guess)))
+
+    def fit_crps(self, F, G, Y, tr, va, n_steps=1500, batch=16, n_samp=32, lr=1e-3, eval_every=100, log=None):
+        """F: (N, S, feat), G: (N, S, latent) guesses, Y: (N, n) realisations; tr/va: instance indices."""
+        F, G, Y = jnp.asarray(F), jnp.asarray(G), jnp.asarray(Y)
+        dec = jax.vmap(jax.vmap(self.decoder))
+        fwd = jax.vmap(jax.vmap(self.coords, in_axes=(None, 0, 0)), in_axes=(None, 0, 0))
+        tr, va = jnp.asarray(tr), jnp.asarray(va)
+
+        def loss(params, idx, sidx):
+            f, g = F[idx][:, sidx], G[idx][:, sidx]
+            return 1e4 * jcrps(dec(fwd(params, f, g)), Y[idx])
+
+        opt = optax.adam(lr)
+
+        @jax.jit
+        def step(params, st, key):
+            k1, k2 = jax.random.split(key)
+            idx = tr[jax.random.randint(k1, (batch,), 0, len(tr))]
+            sidx = jax.random.permutation(k2, F.shape[1])[:n_samp]
+            l, gr = jax.value_and_grad(loss)(params, idx, sidx)
+            up, st = opt.update(gr, st, params)
+            return optax.apply_updates(params, up), st, l
+
+        @jax.jit
+        def val(params):
+            def one(c, i):
+                return c + loss(params, i[None], jnp.arange(F.shape[1])), None
+            return jax.lax.scan(one, 0.0, va)[0] / len(va)
+
+        params, st, key = self.params, opt.init(self.params), self.key
+        best, best_p, hist = float(val(params)), params, []
+        v0 = best
+        for it in range(n_steps):
+            key, k = jax.random.split(key)
+            params, st, l = step(params, st, k)
+            hist.append(float(l))
+            if (it + 1) % eval_every == 0:
+                v = float(val(params))
+                if v < best:
+                    best, best_p = v, params
+        self.params, self.key, self.loss_history = best_p, key, jnp.asarray(hist)
+        if log:
+            log(f"    R3c: val CRPS (1e-4 pu) at R3a start {v0:.4f} -> best {best:.4f}")
+        return best
+
+
+def run_grid(g, Smp, seed, data_dir, meter_frac, pmu_level, fold_weeks, max_folds, n_it, n_steps, s_train):
+    S = setup(g, data_dir, meter_frac, pmu_level, seed)
+    J = JaxFeeder(S)
+    f, O, L, d = S["f"], S["O"], S["L"], S["d"]
+    m, k, u, sh = len(S["met"]), len(S["pmu"]), len(S["unm"]), S["share"]
+    n_in = 2 * m + 2
+    D = O.shape[1]
+    vmd = d["vm"].reshape(-1, SPD, d["vm"].shape[1])
+    Od = O.reshape(-1, SPD, D)
+    n_days = len(O) // SPD
+    rng = np.random.default_rng(seed)
+    lo = np.full(D, -np.inf)
+    n_w = n_days // 7 - 1
+    folds = [list(range(7 + 7 * w, 7 + 7 * (w + fold_weeks))) for w in range(0, n_w, fold_weeks)][:max_folds]
+    U_fine = np.broadcast_to(np.linspace(0.0005, 0.9995, 1000)[:, None], (1000, D))
+    H, nO = build_H(S)
+    lin = lin_rows(S)
+    pmu_b = S["pmu"] - 1
+    oth_b = np.setdiff1d(np.arange(vmd.shape[2] - 1), pmu_b)
+    muO, sdO = O.mean(0), O.std(0) + 1e-12
+    dec_v = lambda x: jnp.abs(J.voltages(x))[1:]
+    log = lambda s: print(s, flush=True)
+    log(f"{g}: {m} metered of {L} loads, {k} PMUs, {u} unmetered")
+
+    def sampler(hon, Qk, yh, z):
+        tau_fine = emp_quantile(hon["u_sorted"], U_fine)
+        Zq = qf_eval(Qk, emp_quantile(hon["u_sorted"], norm.cdf(z @ hon["L2q"].T)))
+        return Zq - qf_eval(Qk, tau_fine).mean(0) + yh
+
+    def lin_offset(yh_rows):
+        """(N, D) point forecasts -> (N, 2k) offsets of the linearised PMU rows."""
+        xb = expand(yh_rows[:, :n_in], S)
+        Vb = f.solve(xb[:, :L], xb[:, L:], 1.0 + 0j, strict=False)
+        return np.c_[np.abs(Vb[:, S["pmu"]]), np.angle(Vb[:, S["pmu"]])] - xb @ lin.T
+
+    def t_rows(Zq, c):
+        """WLS target rows of R3a for samples Zq (..., S, D) with linearisation offsets c (..., 2k)."""
+        cc = c[..., None, :] if Zq.ndim == 3 else c
+        return np.concatenate([Zq[..., :n_in], Zq[..., n_in:] - cc, Zq[..., [2 * m]] * sh, Zq[..., [2 * m + 1]] * sh], -1)
+
+    def feats(Zq, yh, sdb, s):
+        """Zq: (..., S, D), yh/sdb: (..., D), s: step(s) -> (..., S, 2D+2)."""
+        a = 2 * np.pi * np.asarray(s, float) / SPD
+        ctx = np.concatenate([(yh - muO) / sdO, np.stack([np.sin(a), np.cos(a)], -1)], -1)
+        ctx = np.broadcast_to(ctx[..., None, :], Zq.shape[:-1] + (ctx.shape[-1],))
+        return np.concatenate([(Zq - yh[..., None, :]) / sdb[..., None, :], ctx], -1)
+
+    rows = []
+    for fi, test_days in enumerate(folds):
+        t0 = time.time()
+        train_days = [x for x in range(7, 7 + 7 * n_w) if x not in test_days]
+        _, yhat_te = point_forecast(O, train_days, test_days)
+        hon = fit_honest(O, Od, train_days, lo, rng, keep=True)
+        r, blk_r = hon["r"], block_of(np.arange(len(hon["r"])) % SPD)
+        sd_blk = np.stack([r[blk_r == b].std(0) for b in range(N_BLOCK)])
+        Lg = chol(corr_lw((r / sd_blk[blk_r])[:, :n_in]))
+        G_a = [gains(S, H, nO, r[blk_r == b], True) for b in range(N_BLOCK)]
+        # exact projection (R3e): same diagonal weights as R3a, standardised coordinates
+        solvers = []
+        for b in range(N_BLOCK):
+            sd = r[blk_r == b].std(0) + 1e-12
+            den = np.sqrt((sh ** 2).sum())
+            sdz = jnp.asarray(np.r_[sd, sh * sd[2 * m] / den, sh * sd[2 * m + 1] / den])
+            fs = (lambda sdz: (lambda zs: J.constraint(zs * sdz) / sdz[2 * m:D]))(sdz)
+            solvers.append((make_solver(fs, w=jnp.eye(len(sdz)), n_iterations=n_it), np.asarray(sdz)))
+        mq = fit_qr(Od, train_days)
+        Q_te = predict_qr(mq, Od, test_days, lo)
+        # ---- CRPS-trained map (R3c): bank of honest samples on the training days
+        N = len(r)
+        steps = np.arange(N) % SPD
+        Zb = np.stack([sampler(hon, hon["Qh"][i], hon["yh"][i], rng.standard_normal((s_train, D))) for i in range(N)])
+        cb = lin_offset(hon["yh"])
+        Tb = t_rows(Zb, cb)
+        Xlin = np.stack([Tb[i] @ G_a[block_of(steps[i])].T for i in range(N)])
+        Fb = feats(Zb, hon["yh"], sd_blk[block_of(steps)], steps)
+        Yb = vmd[hon["day"], steps, 1:]
+        va = np.where(np.isin(hon["day"], train_days[6::7]))[0]
+        tr = np.setdiff1d(np.arange(N), va)
+        net = CRPSManifoldMap(dec_v, Fb.shape[-1], 2 * L, Xlin.reshape(-1, 2 * L).std(0) + 1e-9, key=seed + fi)
+        net.fit_crps(Fb, Xlin, Yb, tr, va, n_steps=n_steps, log=log)
+        t1 = time.time()
+        vtr = vmd[train_days][:, :, 1:]
+        thr_lo, thr_hi = np.quantile(vtr.min(-1), 0.05), np.quantile(vtr.max(-1), 0.95)
+        viol = 0.0
+        for di, day in enumerate(test_days):
+            c_day = lin_offset(yhat_te[di])
+            for s in range(SPD):
+                v_true = vmd[day, s, 1:]
+                yh, b = yhat_te[di, s], block_of(s)
+                z = rng.standard_normal((Smp, D))
+                Zq = sampler(hon, Q_te[di, s], yh, z)
+                Xa = t_rows(Zq, c_day[s]) @ G_a[b].T
+                for arm in ARMS:
+                    if arm == "B1":
+                        X = expand(yh[:n_in] + sd_blk[b, :n_in] * (z[:, :n_in] @ Lg.T), S)
+                    elif arm == "B2":
+                        X = expand(Zq[:, :n_in], S)
+                    elif arm == "R3a":
+                        X = Xa
+                    elif arm == "R3e":
+                        sol, sdz = solvers[b]
+                        zhat = np.hstack([Zq, Zq[:, [2 * m]] * sh, Zq[:, [2 * m + 1]] * sh])
+                        zp = np.asarray(sol(jnp.asarray(zhat / sdz))) * sdz
+                        if s % 24 == 0:
+                            viol = max(viol, float(np.abs(np.asarray(jax.vmap(J.constraint)(jnp.asarray(zp)))
+                                                          / sdz[2 * m:D]).max()))
+                        X = np.asarray(jax.vmap(J.x_of_z)(jnp.asarray(zp)))
+                    else:
+                        X = net.predict_coords(feats(Zq, yh, sd_blk[b], s), Xa)
+                    V = np.abs(f.solve(X[:, :L], X[:, L:], 1.0 + 0j, strict=False))[:, 1:]
+                    feas = ~np.isnan(V).any(1)
+                    V = V[feas]
+                    cr = crps_samples(V, v_true)
+                    pit = (V < v_true).mean(0)
+                    ql = qloss(V, v_true, QL)
+                    rows.append(dict(
+                        grid=g, fold=fi, day=day, step=s, arm=arm, infeasible=1 - feas.mean(),
+                        crps_v=cr.mean(), crps_pmu=cr[pmu_b].mean(), crps_other=cr[oth_b].mean(),
+                        es_v=energy_score(V, v_true), vs_v=variogram_score(V, v_true),
+                        rmse_v=np.sqrt(((V.mean(0) - v_true) ** 2).mean()),
+                        cov50=np.mean((pit > 0.25) & (pit < 0.75)), cov90=np.mean((pit > 0.05) & (pit < 0.95)),
+                        ql01=ql[0], ql05=ql[1], ql95=ql[2], ql99=ql[3],
+                        p_event=(V.min(1) < thr_lo).mean(), event=float(v_true.min() < thr_lo),
+                        p_over=(V.max(1) > thr_hi).mean(), over=float(v_true.max() > thr_hi),
+                    ))
+        log(f"  {g} fold {fi} done: fit {t1 - t0:.0f}s, test {time.time() - t1:.0f}s, "
+            f"R3e max constraint violation {viol:.1e} (sd units)")
+    return pd.DataFrame(rows)
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("grids", nargs="+")
+    ap.add_argument("--data", default="data-summer2-scr42")
+    ap.add_argument("--meter-frac", type=float, default=0.5)
+    ap.add_argument("--pmu-level", default="20%")
+    ap.add_argument("--fold-weeks", type=int, default=2)
+    ap.add_argument("--samples", type=int, default=400)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--n-it", type=int, default=4, help="make_solver iterations")
+    ap.add_argument("--steps", type=int, default=1500, help="R3c training steps per fold")
+    ap.add_argument("--s-train", type=int, default=64, help="honest samples per training instance for R3c")
+    ap.add_argument("--max-folds", type=int, default=None)
+    ap.add_argument("--out", default="results6-jnlr")
+    a = ap.parse_args()
+    out = Path(a.out)
+    out.mkdir(exist_ok=True)
+    for g in a.grids:
+        df = run_grid(g, a.samples, a.seed, a.data, a.meter_frac, a.pmu_level, a.fold_weeks, a.max_folds,
+                      a.n_it, a.steps, a.s_train)
+        df.to_parquet(out / f"{g}.parquet")

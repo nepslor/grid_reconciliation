@@ -1,0 +1,14 @@
+jax==0.12.1
+flax==0.12.12
+optax==0.2.9
+numpy==2.5.5
+scipy==1.16.3
+pandas==2.3.3
+scikit-learn==1.10.0
+networkx==3.7
+pyarrow==26.0.1
+pvlib==0.16.1
+matplotlib==3.11.2
+tabulate==0.10.0
+gdown
+# JNLR: install separately, see README (the learned map needs jnlr.learn.manifold_map)
