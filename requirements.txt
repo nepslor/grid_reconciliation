@@ -11,4 +11,4 @@ pvlib==0.16.1
 matplotlib==3.11.2
 tabulate==0.10.0
 gdown
-# JNLR: install separately, see README (the learned map needs jnlr.learn.manifold_map)
+jnlr @ git+https://github.com/supsi-dacd-isaac/JNLR.git@b4114c1cacec011d4920e00549db2981f35333d6  # branch "learn"

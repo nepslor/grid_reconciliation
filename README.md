@@ -11,8 +11,7 @@ the ETH/EKZ dataset (summer 2024) and rooftop PV is added with pvlib from MeteoS
 ## Setup
 ```bash
 python3.12 -m venv .venv
-.venv/bin/pip install -r requirements.txt
-.venv/bin/pip install -e /path/to/JNLR        # or from GitHub once jnlr.learn.manifold_map is published there
+.venv/bin/pip install -r requirements.txt     # includes JNLR, pinned to a commit on its `learn` branch
 ./scripts/get_data.sh                          # downloads ~2.2 GB, needs ~35 GB of disk, builds the scenario
 ```
 `get_data.sh` is idempotent and verifies the EKZ archive's md5. The scenario build is deterministic (seed 0).
