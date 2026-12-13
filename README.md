@@ -37,7 +37,7 @@ PVWatts DC). Forecasters see the irradiance and temperature measured at a *diffe
 | `run_arms3.py` | full metering, summer: arms 0, 1, 1s, 2s, 2′c (re-centred QR + Gaussian copula), oracle |
 | `run_pobs.py` | partial observability: 50% meters, transformer P/Q, PMUs at the repo's 20% buses; bottom-up (B1, B2) vs weighted projection (R3a linearised, R3b full covariance) |
 | `jax_pf.py`, `run_jnlr.py` | the same setting with JNLR: exact projection with `make_solver` (R3e) and a `ManifoldMap` variant trained on voltage CRPS (R3c) |
-| `summarise.py`, `prelim_scenario.py` | summaries and scenario diagnostics |
+| `summarise.py`, `summarise_jnlr.py`, `prelim_scenario.py` | summaries (arms 0–2; partial-observability arms) and scenario diagnostics |
 
 Run the JNLR experiment (four grids in parallel, results in `exp/results6-jnlr/`):
 ```bash
