@@ -22,10 +22,33 @@ python3.12 -m venv .venv
 | `data/` | synthetic-grids archive (Google Drive, via the repo's `download_data.py`, pinned commit) | – |
 | `data-ekz/ekz_net.npz` | ETH/EKZ smart meters, Zenodo [10.5281/zenodo.21398768](https://doi.org/10.5281/zenodo.21398768) | `exp/build_ekz_store.py` |
 | `data-meteo/` | MeteoSwiss SwissMetNet 10-min data (open data, data.geo.admin.ch) | – |
-| `data-summer2-scr42/` | summer 2024 scenario | `exp/build_summer2.py` |
+| `data-summer2-scr42/` | summer 2024 scenario, first study (repo loads) | `exp/build_summer2.py --loads repo` |
+| `data-summer3/` | summer 2024 scenario, realistic loads | `exp/build_summer2.py` |
 
-Scenario (`build_summer2.py`): each grid load is mapped to an EKZ meter; 50% of loads get PV, sized so that the
-household's annual 2023 self-consumption is 42%; three random orientations (tilt 10–45°, azimuth 90–270°); PV
+Loads (`assign_loads.py`, default since the first study). Each grid load is a building, populated with
+several real EKZ households (apartments and single-family houses without PV, stratified by dwelling type and
+heat pump). The household count is calibrated per grid. In Swiss-PDGs (Oneto et al., TechRxiv 24607662) a
+building's nominal demand is its footprint share of a top-down demand map, after simultaneity factors. The
+cables are sized so that this loading stays within 3% voltage drop (at nominal load the minimum |V| is 0.970 pu
+in every grid checked). Only the grid total is a validated figure, so the household count N is chosen so that
+the expected 2023 coincident peak of N EKZ households equals the grid's design peak. That peak curve is a
+Monte Carlo over 2,000 draws, cached in `data-ekz/`. N is split over buildings in proportion to their nominal
+demand, at least one each. Grids where one household per building already exceeds the design peak (about 10%,
+including the first study's Jura-Urban 6421-119) are not used.
+The first study (`data-summer2-scr42`) used the repo's loads instead: one meter per load, rescaled. In 25 of
+1,647 grids, three of the first four among them, the repo inflates these loads by 2–15×.
+
+Scenario (`build_summer2.py`): exactly half of the buildings get PV, chosen at random with a seed derived
+from the grid id. Each system is sized so that the building's annual 2023 self-consumption is 42%.
+- **Building level:** the target applies to the building as a whole, as in a Swiss self-consumption
+  community (ZEV). This gives about 20% more PV than sizing each household on its own (0.50 vs 0.41 kWp/MWh).
+- **Source of 42%:** halving net-zero sizing gives a mean self-consumption of 42%
+  ([Energy Efficiency, 2026](https://link.springer.com/article/10.1007/s12053-026-10486-7)). Natural
+  self-consumption without storage spans 15–56% (Luthander et al. 2015 review).
+- **Resulting PV:** a median of 2.6 kWp per household in a PV building, covering 52% of summer consumption.
+- **First study:** `--loads repo` keeps independent 50% coin flips with the same seed for every grid.
+
+Three random orientations per grid (tilt 10–45°, azimuth 90–270°); PV
 from the nearest MeteoSwiss station (Erbs decomposition, Hay-Davies transposition, Faiman cell temperature,
 PVWatts DC). Forecasters see the irradiance and temperature measured at a *different* nearby station.
 
@@ -36,12 +59,21 @@ PVWatts DC). Forecasters see the irradiance and temperature measured at a *diffe
 | `run_arms.py`, `run_arms2.py` | point forecasts, quantile regression (IRLS), first arms on the March data |
 | `run_arms3.py` | full metering, summer: arms 0, 1, 1s, 2s, 2′c (re-centred QR + Gaussian copula), oracle |
 | `run_pobs.py` | partial observability: 50% meters, transformer P/Q, PMUs at the repo's 20% buses; bottom-up (B1, B2) vs weighted projection (R3a linearised, R3b full covariance) |
-| `jax_pf.py`, `run_jnlr.py` | the same setting with JNLR: exact projection with `make_solver` (R3e) and a `ManifoldMap` variant trained on voltage CRPS (R3c) |
+| `jax_pf.py`, `kkt_solver.py`, `run_jnlr.py` | the same setting with JNLR: exact projection with the `make_solver` algorithm, reverse-mode Jacobian, 2 iterations by default (R3e) and a `ManifoldMap` variant trained on voltage CRPS (R3c) |
 | `summarise.py`, `summarise_jnlr.py`, `prelim_scenario.py` | summaries (arms 0–2; partial-observability arms) and scenario diagnostics |
+| `assign_loads.py`, `check_capacity.py` | realistic loads (households per building, calibrated to the design peak, consistency check) and a capacity check of the grids under them (transformer and cable loading, voltages, 2023 and summer) |
+| `select_grids.py`, `stations.py`, `run_many.py`, `summarise_grids.py` | cross-grid study: stratified sample of 27 consistent LV grids (3 per category, 15–45 loads; list in `grids_strat.txt`), weather stations per grid, a resumable multi-grid runner, statistics across grids |
 
-Run the JNLR experiment (four grids in parallel, results in `exp/results6-jnlr/`):
+Reproduce the first study (four grids in parallel, repo loads, results in `exp/results6-jnlr/`):
 ```bash
 nohup ./scripts/run_jnlr_all.sh --samples 200 --steps 1000 > run.log 2>&1 &
+```
+Realistic loads: the cross-grid study (27 grids) and the three consistent first-study grids, in separate result
+folders (set workers x threads to the machine, e.g. 8 x 4 on 32 cores; restart to resume):
+```bash
+cd exp && nohup sh -c '../.venv/bin/python run_many.py grids_strat.txt --workers 8 --threads 4 --out results8-strat -- --samples 200 --steps 1000 && ../.venv/bin/python run_many.py grids_first.txt --workers 3 --threads 8 --out results8-first -- --samples 200 --steps 1000' > run8.log 2>&1 &
+../.venv/bin/python summarise_grids.py results8-strat
+../.venv/bin/python summarise_grids.py results8-first
 ```
 Smoke test (~5–10 min): `cd exp && ../.venv/bin/python -W ignore run_jnlr.py LV__Alps-Periurban__5238-11_1_3_grid --max-folds 1 --samples 20 --steps 20 --out /tmp/smoke`
 

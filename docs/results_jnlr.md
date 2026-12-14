@@ -6,7 +6,7 @@ Arms:
 - **B1**: Gaussian bottom-up.
 - **B2**: quantile-regression (QR) bottom-up.
 - **R3a**: projection that linearises the power flow around the forecast mean (weighted least squares, Z-bus sensitivities).
-- **R3e**: exact nonlinear projection with `jnlr.reconcile.make_solver`, in standardised coordinates.
+- **R3e**: exact nonlinear projection with `jnlr.reconcile.make_solver` (4 iterations in this run), in standardised coordinates. Later runs use `exp/kkt_solver.py`: the same algorithm with a reverse-mode Jacobian and 2 iterations, which changes CRPS by about 0.01%.
 - **R3c**: `CRPSManifoldMap`, a ManifoldMap that predicts latent injections for each sample and is trained on the CRPS of the voltages it decodes. Its output goes through the exact power flow.
 
 ## Voltage CRPS (1e-4 pu), all non-root buses

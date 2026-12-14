@@ -65,7 +65,8 @@ def build(g, pen, pv_factor, seed):
         info.append(dict(load=lid, meter=ids[k], meter_used=ids[k_use], replaced=replaced, sP=sP, sQ=sQ, mean_mar_kw=x.mean()))
     loadP, loadQ = np.stack(loadP, 1), np.stack(loadQ, 1)  # kW, kvar
     info = pd.DataFrame(info)
-    ghi = ghi_15min(STATION[g.split("__")[1]]).reindex(ts[w]).interpolate().fillna(0).to_numpy()
+    ghi = (ghi_15min(STATION[g.split("__")[1]]).reindex(ts[w]).interpolate().fillna(0).to_numpy() if pen > 0
+           else np.zeros(w.sum()))  # loads-only builds (build_summer2) need no station
     has_pv = rng.random(len(info)) < pen
     kwp = np.where(has_pv, pv_factor * np.maximum(info.mean_mar_kw.to_numpy(), 0.1), 0.0)
     a = rng.uniform(0.8, 1.05, len(info))

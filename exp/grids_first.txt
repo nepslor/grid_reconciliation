@@ -1,0 +1,3 @@
+LV__Alps-Periurban__5238-11_1_3_grid
+LV__Midlands-Urban__351-277_0_6_grid
+LV__Midlands-Rural__980-3_0_3_grid

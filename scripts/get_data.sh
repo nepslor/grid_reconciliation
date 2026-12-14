@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Download the raw data and build the scenario used by the experiments. Run from anywhere; everything lands in
 # the repository root (all git-ignored). Needs: git, curl, unzip, python with requirements.txt installed (gdown).
-# Disk: ~1.3 GB + ~25 GB extracted (grids), ~0.9 GB + 8.6 GB (EKZ), 0.3 GB (MeteoSwiss).
+# Disk: ~1.3 GB + ~25 GB extracted (grids), ~0.9 GB + 8.6 GB (EKZ), ~1.5 GB (MeteoSwiss, ~40 MB per station).
 #
 #   data/                synthetic LV grids (topologies, repo load profiles)  <- github.com/mohammadrayati/synthetic-grids
 #   data-ekz/            ETH/EKZ smart-meter dataset                           <- Zenodo 10.5281/zenodo.21398768
 #   data-meteo/          MeteoSwiss SwissMetNet 10-min station data            <- data.geo.admin.ch (open data)
-#   data-summer2-scr42/  summer 2024, PV sized for 42% self-consumption, 50% penetration (built here)
+#   data-summer2-scr42/  first study (results6-jnlr): repo loads, summer 2024, PV for 42% self-consumption, 50% of loads
+#   data-summer3/        realistic loads (several EKZ households per building, calibrated to the grids' design peak),
+#                        same PV rule; the 27 grids of the cross-grid study and the 3 consistent first-study grids
 #
 # Each step is skipped if its output already exists.
 set -euo pipefail
@@ -53,5 +55,12 @@ done
 # 4. summer scenario (deterministic: seed 0)
 if [ ! -f data-summer2-scr42/LV__Midlands-Rural__980-3_0_3_grid.npz ]; then
   (cd exp && "$PY" build_summer2.py $GRIDS --scr 0.42 --pen 0.5 --out data-summer2-scr42)
+fi
+# 5. realistic loads (exp/assign_loads.py) for the first-study grids that pass the consistency check
+#    (exp/grids_first.txt) and the stratified sample (exp/grids_strat.txt, from exp/select_grids.py); weather stations
+#    are chosen per grid by exp/stations.py and downloaded on demand
+missing=$(for g in $(cat exp/grids_first.txt exp/grids_strat.txt); do [ -f data-summer3/$g.npz ] || echo $g; done)
+if [ -n "$missing" ]; then
+  (cd exp && "$PY" build_summer2.py $missing --scr 0.42 --pen 0.5 --loads ekz --out data-summer3)
 fi
 echo "data ready"

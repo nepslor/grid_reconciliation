@@ -53,11 +53,13 @@ def qr_irls(X, Y, taus, it=60):
     B = np.repeat(B[:, None], len(taus), 1)
     sc = np.maximum(np.abs(Y - np.einsum("dnf,df->dn", X, B[:, 0])).mean(1), 1e-6)[:, None, None]
     t = taus[None, :, None]
+    Xt = np.ascontiguousarray(X.transpose(0, 2, 1))  # (D,F,N)
     for i in range(it):
-        R = Y[:, None, :] - np.einsum("dnf,dkf->dkn", X, B)
+        R = Y[:, None, :] - B @ Xt  # (D,K,N)
         W = np.where(R > 0, t, 1 - t) / np.maximum(np.abs(R), sc * max(1e-3, 0.5 ** (i / 4)))
-        A = np.einsum("dnf,dkn,dng->dkfg", X, W, X) + I
-        B = np.linalg.solve(A, np.einsum("dnf,dkn,dn->dkf", X, W, Y)[..., None])[..., 0]
+        XtW = Xt[:, None] * W[:, :, None, :]  # (D,K,F,N); weighted normal equations via batched BLAS matmul
+        A = XtW @ X[:, None] + I
+        B = np.linalg.solve(A, (XtW @ Y[:, None, :, None]))[..., 0]
     return B
 
 
