@@ -6,7 +6,9 @@ Loads (--loads ekz, default): real EKZ residential meters, several per building,
   Grids whose buildings cannot hold one household each are skipped. Output in data-summer3/.
   (--loads repo: the first study's loads, i.e. build_summer.py: repo loads -> recovered ETH/EKZ meters, rescaled.)
 PV: exactly round(pen x L) buildings, chosen at random with a seed from the grid id (--loads repo: independent
-  coin flips with the same seed for every grid, as in the first study).
+  coin flips with the same seed for every grid, as in the first study). The choice is nested across --pen: each
+  level adds buildings to the level below, and --pen 0.5 reproduces data-summer3. A building keeps its
+  orientation and kWp at every level.
 PV truth: pvlib, from measured 10-min global radiation (Erbs split into direct/diffuse), air temperature and wind at the nearest
   MeteoSwiss station (station A): Hay-Davies transposition, Faiman cell temperature, PVWatts DC with
   gamma = -0.37 %/K, 14 % system losses. Three orientations (azimuth ~ U(90, 270), tilt ~ U(10, 45)) are
@@ -29,6 +31,7 @@ import pvlib
 
 import assign_loads as al
 import build_summer as b1
+from nested import nested_choice
 from pf import RadialFeeder
 from stations import stations_for
 
@@ -121,9 +124,13 @@ def build(g, pen, scr_target, rule, seed, loads="ekz"):
     mA, mB = meteo_15min(sA), meteo_15min(sB)
     orients = np.c_[rng.uniform(10, 45, 3), rng.uniform(90, 270, 3)]  # (tilt, azimuth)
     unitA = [pv_per_kwp(mA, lat, lon, t, a) for t, a in orients]
-    if loads == "ekz":  # exactly round(pen * L) buildings
-        has_pv = np.zeros(len(info), bool)
-        has_pv[rng.choice(len(info), int(round(pen * len(info))), replace=False)] = True
+    if loads == "ekz":  # exactly round(pen * L) buildings, nested across --pen levels
+        L = len(info)
+        # The 50% draw of data-summer3 is always made, so the draws after it (orientation classes) and the 50%
+        # level stay as in the main study; other levels add or remove buildings from it.
+        base = rng.choice(L, int(round(0.5 * L)), replace=False)
+        has_pv = np.zeros(L, bool)
+        has_pv[nested_choice(L, base, int(round(pen * L)), [zlib.crc32(g.encode()), seed, 1])] = True
     else:  # first study: independent coin flips
         has_pv = rng.random(len(info)) < pen
     cls = rng.integers(0, 3, len(info))

@@ -24,6 +24,7 @@ python3.12 -m venv .venv
 | `data-meteo/` | MeteoSwiss SwissMetNet 10-min data (open data, data.geo.admin.ch) | – |
 | `data-summer2-scr42/` | summer 2024 scenario, first study (repo loads) | `exp/build_summer2.py --loads repo` |
 | `data-summer3/` | summer 2024 scenario, realistic loads | `exp/build_summer2.py` |
+| `data-abl-pv{00,25,50,75,100}/` | ablation: the same scenario at 0–100% PV, nested (pv50 = `data-summer3`) | `exp/run_ablation.py build` |
 
 Loads (`assign_loads.py`, default since the first study). Each grid load is a building, populated with
 several real EKZ households (apartments and single-family houses without PV, stratified by dwelling type and
@@ -64,6 +65,7 @@ PVWatts DC). Forecasters see the irradiance and temperature measured at a *diffe
 | `assign_loads.py`, `check_capacity.py` | realistic loads (households per building, calibrated to the design peak, consistency check) and a capacity check of the grids under them (transformer and cable loading, voltages, 2023 and summer) |
 | `check_averaging.py` | stress test of the 15-minute averaging assumption: voltages averaged over one-minute fluctuations vs the power flow at average power, and vs single snapshots |
 | `select_grids.py`, `stations.py`, `run_many.py`, `summarise_grids.py` | cross-grid study: stratified sample of 27 consistent LV grids (3 per category, 15–45 loads; list in `grids_strat.txt`), weather stations per grid, a resumable multi-grid runner, statistics across grids |
+| `run_ablation.py`, `summarise_ablation.py`, `nested.py` | ablation over PV penetration (0–100%) and observability (25/50/75% metered × voltage from none, PMU \|V\| and angle, PMU \|V\|, smart-meter \|V\|, noisy smart-meter \|V\|): 19 configurations on the 27 grids, arms B1, B2, B2i (no copula), R3a, R3b, R3c; nested PV and meter draws; gains against each level with CIs over grids |
 
 Reproduce the first study (four grids in parallel, repo loads, results in `exp/results6-jnlr/`):
 ```bash
@@ -76,6 +78,13 @@ cd exp && nohup sh -c '../.venv/bin/python run_many.py grids_strat.txt --workers
 ../.venv/bin/python summarise_grids.py results8-strat
 ../.venv/bin/python summarise_grids.py results8-first
 ```
+Ablation (19 configurations × 27 grids, resumable; results, `summary.md` and figures in `exp/results9-abl/`):
+```bash
+nohup ./scripts/run_ablation.sh 8 4 > exp/run9-abl.log 2>&1 &
+```
+Smoke test of the ablation on one grid (~5 min on 10 cores):
+`cd exp && echo LV__Midlands-Rural__4282-8_0_4_grid > /tmp/one.txt && ../.venv/bin/python run_ablation.py build /tmp/one.txt && ../.venv/bin/python run_ablation.py run /tmp/one.txt --workers 5 --threads 2 --out /tmp/abl -- --max-folds 1 --samples 20 --steps 30 --s-train 8 && ../.venv/bin/python summarise_ablation.py /tmp/abl`
+
 Smoke test (~5–10 min): `cd exp && ../.venv/bin/python -W ignore run_jnlr.py LV__Alps-Periurban__5238-11_1_3_grid --max-folds 1 --samples 20 --steps 20 --out /tmp/smoke`
 
 Evaluation: 8 summer weeks, 4 folds of 2-week test blocks; day-ahead forecasts at 15 min; scores on |V| at all

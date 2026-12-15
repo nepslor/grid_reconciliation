@@ -21,6 +21,17 @@ Arms (common random numbers; every sample ends with an exact AC power flow):
   R3b  as R3a with W = inverse of the full honest error covariance of the observable rows (GLS).
 Scores: |V| at all non-root buses (CRPS, energy, variogram, quantile losses, coverage, Brier), plus CRPS
 split into PMU buses and the rest.
+
+Voltage source (setup's `voltage`, for the ablation; run_grid here supports only the default "pmu"):
+  pmu       |V| and angle at the PMU buses (default, as above)
+  pmu_mag   |V| only at the PMU buses
+  sm        |V| from the smart meters, at the buses of the metered loads (root bus excluded: fixed 1 pu)
+  sm_noisy  as sm, with a fixed gain error per meter ~ N(0, (sm_acc/3)^2) (sm_acc = maximum error, read as a
+            3-sigma bound) and the reading rounded to sm_res (pu). Random error is left out: it averages out
+            over a 15-minute mean of many readings, while a gain error does not.
+  none      no voltage data: transformer P, Q and the metered loads only
+The metered loads are nested across --meter-frac: 0.5 keeps the main study's draw, other shares add or remove
+loads from it.
 """
 import argparse
 from pathlib import Path
@@ -35,8 +46,10 @@ from pf import RadialFeeder
 from run_arms import SPD, N_BLOCK, block_of, point_forecast, emp_quantile, crps_samples, energy_score, variogram_score
 from run_arms2 import fit_qr, predict_qr, qf_eval
 from run_arms3 import fit_honest, chol, qloss, QL, EXT, corr_lw
+from nested import nested_choice
 
 ARMS = ["B1", "B2", "R3a", "R3b"]
+VOLTAGE = ["pmu", "pmu_mag", "sm", "sm_noisy", "none"]
 
 
 def pmu_indices(topo, bus_ids, pmu_level):
@@ -47,7 +60,7 @@ def pmu_indices(topo, bus_ids, pmu_level):
     return np.flatnonzero(np.isin(bus_ids, selected.to_numpy()))
 
 
-def setup(g, data_dir, meter_frac, pmu_level, seed):
+def setup(g, data_dir, meter_frac, pmu_level, seed, voltage="pmu", sm_acc=0.005, sm_res=0.1 / 230):
     d = np.load(EXT / data_dir / f"{g}.npz")
     info = pd.read_csv(EXT / data_dir / f"{g}_loads.csv")
     topo = EXT / "data" / "grid_topology" / Path(*g.split("__"))
@@ -56,18 +69,35 @@ def setup(g, data_dir, meter_frac, pmu_level, seed):
     P, Q = d["P"], d["Q"]
     L = P.shape[1]
     rng = np.random.default_rng(seed)
-    met = np.sort(rng.choice(L, int(round(meter_frac * L)), replace=False))
+    base = rng.choice(L, int(round(0.5 * L)), replace=False)  # the main study's draw
+    met = nested_choice(L, base, int(round(meter_frac * L)), [seed, 1])
     unm = np.setdiff1d(np.arange(L), met)
-    pmu = pmu_indices(topo, f.bus_ids, pmu_level)
+    if len(met) == 0 or len(unm) == 0:
+        raise ValueError(f"{g}: meter fraction {meter_frac} leaves {len(met)} metered and {len(unm)} unmetered loads")
+    if voltage in ("pmu", "pmu_mag"):
+        vbus = pmu_indices(topo, f.bus_ids, pmu_level)
+    elif voltage in ("sm", "sm_noisy"):
+        vbus = np.unique(np.asarray(f.load_bus)[met])
+        vbus = vbus[vbus > 0]
+    elif voltage == "none":
+        vbus = np.array([], int)
+    else:
+        raise ValueError(f"unknown voltage source {voltage}")
+    vang = voltage == "pmu"
+    vm_obs = d["vm"][:, vbus]
+    if voltage == "sm_noisy":
+        nr = np.random.default_rng([seed, 2])
+        vm_obs = np.round(vm_obs * (1 + nr.normal(0, sm_acc / 3, len(vbus))) / sm_res) * sm_res
     V = d["vm"] * np.exp(1j * np.radians(d["va"]))
     s_bus = (P + 1j * Q) @ f.L / f.sn_mva
     I = np.conj(-s_bus[:, 1:] / V[:, 1:]) - f.y_sh[1:] * V[:, 1:]
     S0 = (s_bus[:, 0] + V[:, 0] * np.conj(-I.sum(1))) * f.sn_mva  # transformer flow, MW / Mvar
     U_P, U_Q = S0.real - P[:, met].sum(1), S0.imag - Q[:, met].sum(1)
-    O = np.column_stack([P[:, met], Q[:, met], U_P, U_Q, d["vm"][:, pmu], np.radians(d["va"][:, pmu])])
+    O = np.column_stack([P[:, met], Q[:, met], U_P, U_Q, vm_obs] + ([np.radians(d["va"][:, vbus])] if vang else []))
     share = info.annual_mwh.to_numpy()[unm]
     share = share / share.sum()
-    return dict(f=f, d=d, O=O, met=met, unm=unm, pmu=pmu, share=share, L=L,
+    # vbus: buses with voltage data; vang: angles too. "pmu" is the same array, kept for the code written for PMUs.
+    return dict(f=f, d=d, O=O, met=met, unm=unm, vbus=vbus, vang=vang, pmu=vbus, share=share, L=L,
                 loss_frac=float(((S0.real - P.sum(1)) / np.abs(S0.real).clip(1e-6)).mean()))
 
 
@@ -82,18 +112,19 @@ def expand(z_in, S):
 
 
 def lin_rows(S):
-    """Linearised |V| and angle at PMU buses as functions of all load P, Q (MW): rows (2k, 2L)."""
-    f, pmu, L = S["f"], S["pmu"], S["L"]
-    Zl = f.Zt[np.ix_(pmu, f.load_bus)] / f.sn_mva
+    """Linearised |V| (and angle, if observed) at the voltage buses as functions of all load P, Q (MW):
+    rows (k or 2k, 2L)."""
+    f, vbus = S["f"], S["vbus"]
+    Zl = f.Zt[np.ix_(vbus, f.load_bus)] / f.sn_mva
     R, X = Zl.real, Zl.imag
-    return np.vstack([np.hstack([-R, -X]), np.hstack([-X, R])])
+    return np.vstack([np.hstack([-R, -X])] + ([np.hstack([-X, R])] if S["vang"] else []))
 
 
 def build_H(S):
     """Rows: one per observable column (same order as O), then one prior row per unmetered P and Q."""
-    m, L, met, unm, k = len(S["met"]), S["L"], S["met"], S["unm"], len(S["pmu"])
+    m, L, met, unm = len(S["met"]), S["L"], S["met"], S["unm"]
     u = len(unm)
-    nO = 2 * m + 2 + 2 * k
+    nO = S["O"].shape[1]
     H = np.zeros((nO + 2 * u, 2 * L))
     H[np.arange(m), met] = 1
     H[m + np.arange(m), L + met] = 1
@@ -118,8 +149,12 @@ def gains(S, H, nO, r_blk, diag):
     if diag:
         W[:nO, :nO] = np.diag(1 / sd ** 2)
     else:
-        C = LedoitWolf().fit(r_blk / sd).covariance_ * np.outer(sd, sd)
-        W[:nO, :nO] = np.linalg.inv(C)
+        # Shrink the correlation of the non-constant columns only; a constant column (zero spread) would
+        # otherwise reach the shrinkage target through round-off. It keeps its diagonal weight, as in R3a.
+        ok = r_blk.std(0) > 0
+        Cz = np.eye(len(sd))
+        Cz[np.ix_(ok, ok)] = LedoitWolf().fit(r_blk[:, ok] / sd[ok]).covariance_
+        W[:nO, :nO] = np.linalg.inv(Cz * np.outer(sd, sd))
     W[nO:, nO:] = np.diag(1 / np.r_[sp, sq] ** 2 + 0.0)
     A = H.T @ W @ H
     # A constant meter's inverse variance would dominate a trace-based ridge on every load.

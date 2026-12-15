@@ -1,9 +1,9 @@
 """JAX version of the radial-feeder power flow and of the partial-observability constraint for JNLR.
 
 Ambient vector of the exact projection (same rows as the linear WLS of run_pobs.R3a):
-  z = [P_met (m), Q_met (m), U_P, U_Q, |V|_pmu (k), angle_pmu (k), P_unm (u), Q_unm (u)]
-The first D = 2m+2+2k entries are the forecast columns; the last 2u are the unmetered loads (prior rows).
-Constraint f(z) = 0 (2+2k rows): U and the PMU readings equal the power flow of the injections in z.
+  z = [P_met (m), Q_met (m), U_P, U_Q, |V| at the voltage buses (k), angle there (k, if observed), P_unm (u), Q_unm (u)]
+The first D entries are the forecast columns; the last 2u are the unmetered loads (prior rows).
+Constraint f(z) = 0 (D - 2m rows): U and the voltage readings equal the power flow of the injections in z.
 """
 import jax
 
@@ -17,10 +17,10 @@ N_PF = 15  # fixed-point iterations; converged to < 1e-10 on all four feeders at
 class JaxFeeder:
     def __init__(self, S):
         f = S["f"]
-        self.L, self.m, self.k = S["L"], len(S["met"]), len(S["pmu"])
+        self.L, self.m, self.k, self.vang = S["L"], len(S["met"]), len(S["vbus"]), S["vang"]
         self.u = len(S["unm"])
-        self.D = 2 * self.m + 2 + 2 * self.k
-        self.met, self.unm, self.pmu = (jnp.asarray(S[a]) for a in ("met", "unm", "pmu"))
+        self.D = 2 * self.m + 2 + (2 if self.vang else 1) * self.k
+        self.met, self.unm, self.vbus = (jnp.asarray(S[a]) for a in ("met", "unm", "vbus"))
         self.Zt = jnp.asarray(f.Zt, dtype=jnp.complex128)
         self.ysh = jnp.asarray(f.y_sh)
         self.Lm = jnp.asarray(f.L) / f.sn_mva
@@ -45,12 +45,12 @@ class JaxFeeder:
         return S0.real, S0.imag
 
     def observables(self, x, V=None):
-        """Forecast columns [P_met, Q_met, U_P, U_Q, |V|_pmu, angle_pmu] implied by injections x."""
+        """Forecast columns [P_met, Q_met, U_P, U_Q, |V| (, angle) at the voltage buses] implied by injections x."""
         V = self.voltages(x) if V is None else V
         P0, Q0 = self.root_flow(x, V)
         L, met = self.L, self.met
         return jnp.concatenate([x[met], x[L + met], jnp.stack([P0 - x[met].sum(), Q0 - x[L + met].sum()]),
-                                jnp.abs(V[self.pmu]), jnp.angle(V[self.pmu])])
+                                jnp.abs(V[self.vbus])] + ([jnp.angle(V[self.vbus])] if self.vang else []))
 
     def x_of_z(self, z):
         m, D, u, L = self.m, self.D, self.u, self.L

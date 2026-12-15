@@ -13,6 +13,12 @@ Arms (common random numbers; every arm ends with the exact numpy power flow for 
        forecast and the time of day; output: a correction to R3a's injections (zero at initialisation,
        so it starts exactly at R3a). Trained per fold to minimise the CRPS of |V| at all buses on the
        honest (inner-fold) forecasts of the training days, early-stopped on held-out training days.
+For the ablation (run_ablation.py), --arms also accepts
+  B2i  bottom-up as B2 with independent columns (no copula), to measure the copula's benefit
+  R3b  as R3a with W = inverse of the full (Ledoit-Wolf) honest error covariance, per block (run_pobs.gains)
+and --voltage chooses the voltage data (run_pobs.setup): pmu (default), pmu_mag, sm, sm_noisy or none.
+Diagnostic per fold, in every row: mean pairwise correlation of the metered loads' honest P errors, over all
+steps (rho_all) and at midday, 09:00-16:00 UTC (rho_mid). crps_pmu is the CRPS at the buses with voltage data.
 """
 import argparse
 import time
@@ -32,9 +38,19 @@ from kkt_solver import make_solver
 from run_arms import SPD, N_BLOCK, block_of, point_forecast, emp_quantile, crps_samples, energy_score, variogram_score
 from run_arms2 import fit_qr, predict_qr, qf_eval, ZK
 from run_arms3 import fit_honest, chol, qloss, QL, corr_lw
-from run_pobs import setup, expand, lin_rows, build_H, gains
+from run_pobs import setup, expand, lin_rows, build_H, gains, VOLTAGE
 
-ARMS = ["B1", "B2", "R3a", "R3e", "R3c"]
+ARMS = ["B1", "B2", "R3a", "R3e", "R3c"]  # main study
+ALL_ARMS = ["B1", "B2", "B2i", "R3a", "R3b", "R3e", "R3c"]
+MIDDAY = slice(36, 64)  # 09:00-16:00 UTC, as in prelim_scenario.py
+
+
+def mean_corr(R):
+    """Mean pairwise correlation of the columns of R with non-zero spread (nan if fewer than two)."""
+    R = R[:, R.std(0) > 0]
+    if R.shape[1] < 2:
+        return np.nan
+    return float(np.corrcoef(R.T)[np.triu_indices(R.shape[1], 1)].mean())
 
 
 def jcrps(V, y):
@@ -123,11 +139,12 @@ def qf_eval_b(Qk, tau):
     return q0 * (1 - w) + q1 * w
 
 
-def run_grid(g, Smp, seed, data_dir, meter_frac, pmu_level, fold_weeks, max_folds, n_it, n_steps, s_train, jac):
-    S = setup(g, data_dir, meter_frac, pmu_level, seed)
+def run_grid(g, Smp, seed, data_dir, meter_frac, pmu_level, fold_weeks, max_folds, n_it, n_steps, s_train, jac,
+             arms=ARMS, voltage="pmu", sm_acc=0.005, sm_res=0.1 / 230):
+    S = setup(g, data_dir, meter_frac, pmu_level, seed, voltage, sm_acc, sm_res)
     J = JaxFeeder(S)
     f, O, L, d = S["f"], S["O"], S["L"], S["d"]
-    m, k, u, sh = len(S["met"]), len(S["pmu"]), len(S["unm"]), S["share"]
+    m, k, u, sh, vang = len(S["met"]), len(S["vbus"]), len(S["unm"]), S["share"], S["vang"]
     n_in = 2 * m + 2
     D = O.shape[1]
     vmd = d["vm"].reshape(-1, SPD, d["vm"].shape[1])
@@ -140,18 +157,21 @@ def run_grid(g, Smp, seed, data_dir, meter_frac, pmu_level, fold_weeks, max_fold
     U_fine = np.broadcast_to(np.linspace(0.0005, 0.9995, 1000)[:, None], (1000, D))
     H, nO = build_H(S)
     lin = lin_rows(S)
-    pmu_b = S["pmu"] - 1
+    pmu_b = S["vbus"] - 1  # buses with voltage data, in the non-root voltage vector
     oth_b = np.setdiff1d(np.arange(vmd.shape[2] - 1), pmu_b)
     muO, sdO = O.mean(0), O.std(0) + 1e-12
     dec_v = lambda x: jnp.abs(J.voltages(x))[1:]
     log = lambda s: print(s, flush=True)
     con_v, xz_v = jax.jit(jax.vmap(J.constraint)), jax.jit(jax.vmap(J.x_of_z))
-    log(f"{g}: {m} metered of {L} loads, {k} PMUs, {u} unmetered")
+    log(f"{g}: {m} metered of {L} loads, {u} unmetered; voltage {voltage} at {k} buses"
+        f"{' with angles' if vang else ''}; arms {','.join(arms)}")
 
-    def sampler(hon, Qk, yh, z):
-        """Re-centred QR + copula samples. Qk: (N, D, K), yh: (N, D), z: (N, S, D) -> (N, S, D)."""
+    def sampler(hon, Qk, yh, z, indep=False):
+        """Re-centred QR + copula samples (independent columns if indep).
+        Qk: (N, D, K), yh: (N, D), z: (N, S, D) -> (N, S, D)."""
         N, Sz, _ = z.shape
-        u = emp_quantile(hon["u_sorted"], norm.cdf(z.reshape(-1, D) @ hon["L2q"].T)).reshape(N, Sz, D)
+        zc = z.reshape(-1, D) if indep else z.reshape(-1, D) @ hon["L2q"].T
+        u = emp_quantile(hon["u_sorted"], norm.cdf(zc)).reshape(N, Sz, D)
         mu = np.concatenate([qf_eval_b(Qk[i:i + 256], np.broadcast_to(hon["tau_fine"], (len(Qk[i:i + 256]),) +
                                                                      hon["tau_fine"].shape)).mean(1)
                              for i in range(0, N, 256)])
@@ -161,7 +181,8 @@ def run_grid(g, Smp, seed, data_dir, meter_frac, pmu_level, fold_weeks, max_fold
         """(N, D) point forecasts -> (N, 2k) offsets of the linearised PMU rows."""
         xb = expand(yh_rows[:, :n_in], S)
         Vb = f.solve(xb[:, :L], xb[:, L:], 1.0 + 0j, strict=False)
-        return np.c_[np.abs(Vb[:, S["pmu"]]), np.angle(Vb[:, S["pmu"]])] - xb @ lin.T
+        Vv = Vb[:, S["vbus"]]
+        return np.c_[(np.abs(Vv), np.angle(Vv)) if vang else (np.abs(Vv),)] - xb @ lin.T
 
     def t_rows(Zq, c):
         """WLS target rows of R3a for samples Zq (..., S, D) with linearisation offsets c (..., 2k)."""
@@ -187,10 +208,14 @@ def run_grid(g, Smp, seed, data_dir, meter_frac, pmu_level, fold_weeks, max_fold
         # Keep zero spread for sampling, but avoid dividing by zero in the standardised features.
         scale_blk = np.where(sd_blk == 0, 1.0, sd_blk)
         Lg = chol(corr_lw((r / scale_blk[blk_r])[:, :n_in]))
+        steps_r = np.arange(len(r)) % SPD
+        rho_all, rho_mid = mean_corr(r[:, :m]), mean_corr(r[(steps_r >= MIDDAY.start) & (steps_r < MIDDAY.stop), :m])
+        log(f"  fold {fi}: mean correlation of metered P errors {rho_all:.3f} (midday {rho_mid:.3f})")
         G_a = [gains(S, H, nO, r[blk_r == b], True) for b in range(N_BLOCK)]
+        G_b = [gains(S, H, nO, r[blk_r == b], False) for b in range(N_BLOCK)] if "R3b" in arms else None
         # exact projection (R3e): same diagonal weights as R3a, standardised coordinates
         solvers = []
-        for b in range(N_BLOCK):
+        for b in range(N_BLOCK if "R3e" in arms else 0):
             sd = r[blk_r == b].std(0) + 1e-12
             den = np.sqrt((sh ** 2).sum())
             sdz = jnp.asarray(np.r_[sd, sh * sd[2 * m] / den, sh * sd[2 * m + 1] / den])
@@ -201,7 +226,8 @@ def run_grid(g, Smp, seed, data_dir, meter_frac, pmu_level, fold_weeks, max_fold
         # ---- CRPS-trained map (R3c): bank of honest samples on the training days
         N = len(r)
         steps = np.arange(N) % SPD
-        Zb = sampler(hon, hon["Qh"], hon["yh"], rng.standard_normal((N, s_train, D)))
+        Zb = sampler(hon, hon["Qh"], hon["yh"], rng.standard_normal((N, s_train, D)))  # drawn even without R3c,
+        # so that the test samples are the same for any choice of arms
         cb = lin_offset(hon["yh"])
         Tb = t_rows(Zb, cb)
         Xlin = np.empty(Tb.shape[:2] + (2 * L,))
@@ -212,8 +238,9 @@ def run_grid(g, Smp, seed, data_dir, meter_frac, pmu_level, fold_weeks, max_fold
         Yb = vmd[hon["day"], steps, 1:]
         va = np.where(np.isin(hon["day"], train_days[6::7]))[0]
         tr = np.setdiff1d(np.arange(N), va)
-        net = CRPSManifoldMap(dec_v, Fb.shape[-1], 2 * L, Xlin.reshape(-1, 2 * L).std(0) + 1e-9, key=seed + fi)
-        net.fit_crps(Fb, Xlin, Yb, tr, va, n_steps=n_steps, log=log)
+        if "R3c" in arms:
+            net = CRPSManifoldMap(dec_v, Fb.shape[-1], 2 * L, Xlin.reshape(-1, 2 * L).std(0) + 1e-9, key=seed + fi)
+            net.fit_crps(Fb, Xlin, Yb, tr, va, n_steps=n_steps, log=log)
         t1 = time.time()
         vtr = vmd[train_days][:, :, 1:]
         thr_lo, thr_hi = np.quantile(vtr.min(-1), 0.05), np.quantile(vtr.max(-1), 0.95)
@@ -225,14 +252,19 @@ def run_grid(g, Smp, seed, data_dir, meter_frac, pmu_level, fold_weeks, max_fold
                 yh, b = yhat_te[di, s], block_of(s)
                 z = rng.standard_normal((Smp, D))
                 Zq = sampler(hon, Q_te[di, s][None], yh[None], z[None])[0]
-                Xa = t_rows(Zq, c_day[s]) @ G_a[b].T
-                for arm in ARMS:
+                Tq = t_rows(Zq, c_day[s])
+                Xa = Tq @ G_a[b].T
+                for arm in arms:
                     if arm == "B1":
                         X = expand(yh[:n_in] + sd_blk[b, :n_in] * (z[:, :n_in] @ Lg.T), S)
                     elif arm == "B2":
                         X = expand(Zq[:, :n_in], S)
+                    elif arm == "B2i":
+                        X = expand(sampler(hon, Q_te[di, s][None], yh[None], z[None], indep=True)[0][:, :n_in], S)
                     elif arm == "R3a":
                         X = Xa
+                    elif arm == "R3b":
+                        X = Tq @ G_b[b].T
                     elif arm == "R3e":
                         sol, sdz = solvers[b]
                         zhat = np.hstack([Zq, Zq[:, [2 * m]] * sh, Zq[:, [2 * m + 1]] * sh])
@@ -250,16 +282,17 @@ def run_grid(g, Smp, seed, data_dir, meter_frac, pmu_level, fold_weeks, max_fold
                     ql = qloss(V, v_true, QL)
                     rows.append(dict(
                         grid=g, fold=fi, day=day, step=s, arm=arm, infeasible=1 - feas.mean(),
-                        crps_v=cr.mean(), crps_pmu=cr[pmu_b].mean(), crps_other=cr[oth_b].mean(),
+                        crps_v=cr.mean(), crps_pmu=cr[pmu_b].mean() if k else np.nan, crps_other=cr[oth_b].mean(),
                         es_v=energy_score(V, v_true), vs_v=variogram_score(V, v_true),
                         rmse_v=np.sqrt(((V.mean(0) - v_true) ** 2).mean()),
                         cov50=np.mean((pit > 0.25) & (pit < 0.75)), cov90=np.mean((pit > 0.05) & (pit < 0.95)),
                         ql01=ql[0], ql05=ql[1], ql95=ql[2], ql99=ql[3],
                         p_event=(V.min(1) < thr_lo).mean(), event=float(v_true.min() < thr_lo),
                         p_over=(V.max(1) > thr_hi).mean(), over=float(v_true.max() > thr_hi),
+                        rho_all=rho_all, rho_mid=rho_mid,
                     ))
-        log(f"  {g} fold {fi} done: fit {t1 - t0:.0f}s, test {time.time() - t1:.0f}s, "
-            f"R3e max constraint violation {viol:.1e} (sd units)")
+        log(f"  {g} fold {fi} done: fit {t1 - t0:.0f}s, test {time.time() - t1:.0f}s"
+            + (f", R3e max constraint violation {viol:.1e} (sd units)" if "R3e" in arms else ""))
     return pd.DataFrame(rows)
 
 
@@ -277,11 +310,18 @@ if __name__ == "__main__":
     ap.add_argument("--steps", type=int, default=1500, help="R3c training steps per fold")
     ap.add_argument("--s-train", type=int, default=64, help="honest samples per training instance for R3c")
     ap.add_argument("--max-folds", type=int, default=None)
+    ap.add_argument("--arms", default=",".join(ARMS), help=f"comma-separated, from {','.join(ALL_ARMS)}")
+    ap.add_argument("--voltage", default="pmu", choices=VOLTAGE, help="voltage data (see run_pobs.py)")
+    ap.add_argument("--sm-acc", type=float, default=0.005,
+                    help="smart-meter voltage: maximum gain error, fraction of the reading (3 sigma)")
+    ap.add_argument("--sm-res", type=float, default=0.1 / 230, help="smart-meter voltage resolution, pu")
     ap.add_argument("--out", default="results6-jnlr")
     a = ap.parse_args()
+    arms = a.arms.split(",")
+    assert set(arms) <= set(ALL_ARMS), f"unknown arms {set(arms) - set(ALL_ARMS)}"
     out = Path(a.out)
     out.mkdir(exist_ok=True)
     for g in a.grids:
         df = run_grid(g, a.samples, a.seed, a.data, a.meter_frac, a.pmu_level, a.fold_weeks, a.max_folds,
-                      a.n_it, a.steps, a.s_train, a.jac)
+                      a.n_it, a.steps, a.s_train, a.jac, arms, a.voltage, a.sm_acc, a.sm_res)
         df.to_parquet(out / f"{g}.parquet")
