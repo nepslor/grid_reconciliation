@@ -1,9 +1,12 @@
 """Ablation over PV penetration and observability (pseudo-article, "Planned ablation study").
 
-19 configurations, each run on every grid of the list with run_jnlr.py:
+23 configurations, each run on every grid of the list with run_jnlr.py:
   PV axis             pv{0,25,50,75,100}, 50% metered, PMU |V| and angle (pmu)
   observability axis  metered {25,50,75}% x voltage {none, pmu, pmu_mag, sm, sm_noisy}, 50% PV
-  (the base case pv50-m50-pmu belongs to both axes)
+  noise axis          sm_noisy at 50% metered and 50% PV with a smart-meter gain error (maximum, read as 3 sigma)
+                      of 0.1, 0.2, 1 and 2%; with sm (0%) and sm_noisy (0.5%, the default) it spans
+                      0-2%. 0.1% and 0.5% are the IEC 61000-4-30 class A and S voltage limits (from memory)
+  (the base case pv50-m50-pmu belongs to the first two axes)
 Arms B1, B2, B2i, R3a, R3b, R3c, R3o (R3e is left out: it matched R3a at the highest cost). R3c trains on |V| at
 every bus, R3o only on the observed readings (run_jnlr.py).
 PV levels and metered loads are nested (build_summer2.py, run_pobs.setup); voltage sources: run_pobs.py.
@@ -27,6 +30,8 @@ from run_many import HERE, grid_sizes, pool
 PV = [0, 25, 50, 75, 100]
 METER = [25, 50, 75]
 VOLT = ["none", "pmu", "pmu_mag", "sm", "sm_noisy"]
+SM_ACC = 0.5  # % maximum gain error of sm_noisy (run_jnlr default)
+ACC = [0.1, 0.2, 1, 2]  # % gain errors of the noise axis, besides 0 (sm) and SM_ACC (sm_noisy)
 ARMS = "B1,B2,B2i,R3a,R3b,R3c,R3o"
 DEFAULTS = ["--samples", "200", "--steps", "1000"]  # as results8-strat
 
@@ -36,9 +41,12 @@ def data_dir(pv):
 
 
 def configs():
-    """name -> (PV %, metered %, voltage source); PV axis first, then the observability cells."""
-    c = {f"pv{p:02d}-m50-pmu": (p, 50, "pmu") for p in PV}
-    c.update({f"pv50-m{m}-{v}": (50, m, v) for m in METER for v in VOLT})
+    """name -> (PV %, metered %, voltage source, smart-meter gain error % or None); PV axis, observability cells,
+    then the noise axis."""
+    acc = lambda v: SM_ACC if v == "sm_noisy" else None
+    c = {f"pv{p:02d}-m50-pmu": (p, 50, "pmu", None) for p in PV}
+    c.update({f"pv50-m{m}-{v}": (50, m, v, acc(v)) for m in METER for v in VOLT})
+    c.update({f"pv50-m50-sm_noisy-acc{a:g}": (50, 50, "sm_noisy", a) for a in ACC})
     return c
 
 
@@ -61,12 +69,12 @@ if __name__ == "__main__":
         assert not unknown, f"unknown configurations {unknown}"
         C = {k: v for k, v in C.items() if k in a.only.split(",")}
     if a.cmd == "list":
-        for k, (p, m, v) in C.items():
-            print(f"{k:22s} PV {p:3d}%  metered {m}%  voltage {v}")
+        for k, (p, m, v, e) in C.items():
+            print(f"{k:28s} PV {p:3d}%  metered {m}%  voltage {v}" + (f", gain error {e:g}%" if e is not None else ""))
         sys.exit(0)
     grids = [g for g in Path(a.grid_list).read_text().split() if g]
     if a.cmd == "build":
-        for p in sorted({p for p, _, _ in C.values()}):
+        for p in sorted({c[0] for c in C.values()}):
             out = HERE.parent / data_dir(p)
             todo = [g for g in grids if not (out / f"{g}.npz").exists()]
             print(f"{data_dir(p)}: {len(grids) - len(todo)} built, {len(todo)} to build", flush=True)
@@ -76,8 +84,9 @@ if __name__ == "__main__":
         sys.exit(0)
     n_load = grid_sizes()
     jobs = [(f"{k} {g}", HERE / a.out / k, g,
-             ["--data", data_dir(p), "--meter-frac", str(m / 100), "--voltage", v, "--arms", ARMS] + DEFAULTS + rest)
-            for g in sorted(grids, key=lambda g: -n_load.get(g, 0)) for k, (p, m, v) in C.items()]
-    missing = sorted({data_dir(p) for p, _, _ in C.values() if not (HERE.parent / data_dir(p)).is_dir()})
+             ["--data", data_dir(p), "--meter-frac", str(m / 100), "--voltage", v, "--arms", ARMS]
+             + (["--sm-acc", str(e / 100)] if e is not None else []) + DEFAULTS + rest)
+            for g in sorted(grids, key=lambda g: -n_load.get(g, 0)) for k, (p, m, v, e) in C.items()]
+    missing = sorted({data_dir(c[0]) for c in C.values() if not (HERE.parent / data_dir(c[0])).is_dir()})
     assert not missing, f"missing data folders {missing}: run `python run_ablation.py build {a.grid_list}` first"
     sys.exit(1 if pool(jobs, a.workers, a.threads, a.python) else 0)

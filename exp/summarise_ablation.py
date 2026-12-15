@@ -8,8 +8,10 @@ as in summarise_grids.py. Within a configuration:
 Across configurations, paired by day: the value of voltage data, arm@(metered, source) vs arm@(metered, none) (H2).
 Diagnostic: mean pairwise correlation of the metered loads' honest P errors (rho_all, and rho_mid at midday).
 
+Noise axis: the same comparisons against the smart-meter gain error, 0% (sm) to 2% at 50% metered.
+
 usage: python summarise_ablation.py results9-abl      -> <results>/summary.md, gains.csv, fig_pv.png, fig_obs.png,
-                                                          fig_volt.png
+                                                          fig_volt.png, fig_noise.png
 """
 import argparse
 from pathlib import Path
@@ -22,7 +24,7 @@ import numpy as np
 import pandas as pd
 from scipy.stats import binomtest
 
-from run_ablation import METER, PV, VOLT, configs
+from run_ablation import ACC, METER, PV, SM_ACC, VOLT, configs
 
 COMP = [("B2", "B2i"), ("R3b", "R3a"), ("R3a", "B2"), ("R3c", "R3a"), ("R3o", "R3a"), ("R3c", "R3o"), ("R3c", "B2"),
         ("B2", "B1")]
@@ -77,7 +79,7 @@ def gains_table(daily):
     have = set(daily.index.droplevel(["arm", "day"]).unique())
     for (k, g), d in daily.groupby(level=["config", "grid"]):
         d = d.droplevel(["config", "grid"])
-        pv, m, v = C[k]
+        pv, m, v, _ = C[k]
         arms = d.index.get_level_values("arm").unique()
         for x, b in COMP:
             if x in arms and b in arms:
@@ -128,7 +130,9 @@ def main():
            "grids, grids improved / grids.\n",
            "## Runs\n", pd.DataFrame({"grids": n_by.reindex(list(C)).fillna(0).astype(int),
                                       "PV %": [C[k][0] for k in C], "metered %": [C[k][1] for k in C],
-                                      "voltage": [C[k][2] for k in C]}).to_markdown(), ""]
+                                      "voltage": [C[k][2] for k in C],
+                                      "gain error %": [C[k][3] if C[k][3] is not None else "" for k in C]}
+                                     ).to_markdown(), ""]
     S = lambda q: stats(G.query(q).gain) if len(G) else stats([])
 
     # ---- PV axis
@@ -159,6 +163,21 @@ def main():
         tt = pd.DataFrame({v: {f"{m}%": cell(S(f"config == 'pv50-m{m}-{v}' and comp == '{arm}: {v} vs none'"))
                                 for m in METER} for v in VOLT if v != "none"})
         out += [f"### {arm}\n", tt.to_markdown(), ""]
+
+    # ---- noise axis
+    noise = {0: "pv50-m50-sm"} | {a: f"pv50-m50-sm_noisy-acc{a:g}" for a in ACC} | {SM_ACC: "pv50-m50-sm_noisy"}
+    noise = dict(sorted(noise.items()))
+    ncomp = [f"{x} vs {b}" for x, b in [("R3a", "B2"), ("R3c", "R3a"), ("R3o", "R3a"), ("R3c", "R3o"), ("R3b", "R3a")]]
+    t = {}
+    for e, k in noise.items():
+        v = "sm" if e == 0 else "sm_noisy"
+        row = {c: cell(S(f"config == '{k}' and comp == '{c}'")) for c in ncomp}
+        row.update({f"{a} vs none": cell(S(f"config == '{k}' and comp == '{a}: {v} vs none'")) for a in VARMS})
+        t[f"{e:g}%"] = row
+    out += ["## Noise axis (50% PV, 50% metered, smart-meter |V|): rows maximum gain error per meter\n",
+            "0% is the noise-free sm cell; the others add a fixed gain error per meter ~ N(0, (e/3)^2) and 0.1 V "
+            "resolution. 'vs none': the same arm without voltage data (value of the smart-meter voltages).\n",
+            pd.DataFrame(t).T.to_markdown(), ""]
 
     # ---- absolute scores
     crps = (1e4 * daily.groupby(level=["config", "grid", "arm"]).mean().groupby(level=["config", "arm"]).mean()).unstack()
@@ -211,6 +230,23 @@ def main():
     axs[0].legend(frameon=False, fontsize=8, title="voltage data", title_fontsize=8)
     fig.tight_layout()
     fig.savefig(R / "fig_volt.png", dpi=150)
+
+    xs = np.arange(len(noise))
+    fig, (a1, a2) = plt.subplots(1, 2, figsize=(10, 3.8))
+    for j, arm in enumerate(["R3a", "R3c", "R3o"]):
+        errline(a1, xs, [S(f"config == '{k}' and comp == '{arm}: {'sm' if e == 0 else 'sm_noisy'} vs none'")
+                         for e, k in noise.items()], SLOT[j], "o^s"[j], arm, dx=(j - 1) * 0.08)
+    style(a1, "Value of smart-meter voltages (vs none)")
+    for j, c in enumerate(["R3o vs R3a", "R3c vs R3o"]):
+        errline(a2, xs, [S(f"config == '{k}' and comp == '{c}'") for k in noise.values()], SLOT[3 + j], "vD"[j], c,
+                dx=(j - 0.5) * 0.08)
+    style(a2, "Learned map with noisy readings")
+    for ax in (a1, a2):
+        ax.set_xticks(xs, [f"{e:g}" for e in noise])
+        ax.set_xlabel("smart-meter gain error, % (maximum, 3 sigma)", color=INK2, fontsize=9)
+        ax.legend(frameon=False, fontsize=8)
+    fig.tight_layout()
+    fig.savefig(R / "fig_noise.png", dpi=150)
     print((R / "summary.md").read_text())
 
 
