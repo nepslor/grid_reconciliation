@@ -65,7 +65,7 @@ PVWatts DC). Forecasters see the irradiance and temperature measured at a *diffe
 | `assign_loads.py`, `check_capacity.py` | realistic loads (households per building, calibrated to the design peak, consistency check) and a capacity check of the grids under them (transformer and cable loading, voltages, 2023 and summer) |
 | `check_averaging.py` | stress test of the 15-minute averaging assumption: voltages averaged over one-minute fluctuations vs the power flow at average power, and vs single snapshots |
 | `select_grids.py`, `stations.py`, `run_many.py`, `summarise_grids.py` | cross-grid study: stratified sample of 27 consistent LV grids (3 per category, 15–45 loads; list in `grids_strat.txt`), weather stations per grid, a resumable multi-grid runner, statistics across grids |
-| `run_ablation.py`, `summarise_ablation.py`, `nested.py` | ablation over PV penetration (0–100%) and observability (25/50/75% metered × voltage from none, PMU \|V\| and angle, PMU \|V\|, smart-meter \|V\|, noisy smart-meter \|V\|) and smart-meter gain error (0–2%): 23 configurations on the 27 grids, arms B1, B2, B2i (no copula), R3a, R3b, R3c, R3o (R3c trained on observed voltages only); nested PV and meter draws; gains against each level with CIs over grids |
+| `run_ablation.py`, `summarise_ablation.py`, `nested.py` | ablation: full matrix of PV penetration (0, 25, 50, 75, 100%) × metered share (25/50/75%) × voltage data (none, PMU \|V\| and angle, PMU \|V\|, smart-meter \|V\|, noisy smart-meter \|V\|), plus smart-meter gain error 0–2% at 50% PV and 50% metered: 79 configurations on the 27 grids, arms B1, B2, B2i (no copula), R3a, R3b, R3c, R3o (R3c trained on observed voltages only); nested PV and meter draws; gains against each level with CIs over grids |
 
 Reproduce the first study (four grids in parallel, repo loads, results in `exp/results6-jnlr/`):
 ```bash
@@ -78,11 +78,13 @@ cd exp && nohup sh -c '../.venv/bin/python run_many.py grids_strat.txt --workers
 ../.venv/bin/python summarise_grids.py results8-strat
 ../.venv/bin/python summarise_grids.py results8-first
 ```
-Ablation (23 configurations × 27 grids, resumable; results, `summary.md` and figures in `exp/results9-abl/`):
+Ablation (79 configurations × 27 grids, resumable; results, `summary.md` and figures in `exp/results9-abl/`). Each run
+uses about one core and up to ~3–4 GB, so use 2 threads per worker and workers = min(cores / 2, RAM in GB / 4);
+roughly 500 process-hours, about 1.3 days on 16 workers:
 ```bash
-nohup ./scripts/run_ablation.sh 8 4 > exp/run9-abl.log 2>&1 &
+nohup ./scripts/run_ablation.sh 16 2 > exp/run9-abl.log 2>&1 &
 ```
-Smoke test of the ablation on one grid (~5 min on 10 cores):
+Smoke test of the ablation on one grid (~20 min on 10 cores):
 `cd exp && echo LV__Midlands-Rural__4282-8_0_4_grid > /tmp/one.txt && ../.venv/bin/python run_ablation.py build /tmp/one.txt && ../.venv/bin/python run_ablation.py run /tmp/one.txt --workers 5 --threads 2 --out /tmp/abl -- --max-folds 1 --samples 20 --steps 30 --s-train 8 && ../.venv/bin/python summarise_ablation.py /tmp/abl`
 
 Smoke test (~5–10 min): `cd exp && ../.venv/bin/python -W ignore run_jnlr.py LV__Alps-Periurban__5238-11_1_3_grid --max-folds 1 --samples 20 --steps 20 --out /tmp/smoke`

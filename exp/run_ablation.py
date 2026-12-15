@@ -1,12 +1,12 @@
 """Ablation over PV penetration and observability (pseudo-article, "Planned ablation study").
 
-23 configurations, each run on every grid of the list with run_jnlr.py:
-  PV axis             pv{0,25,50,75,100}, 50% metered, PMU |V| and angle (pmu)
-  observability axis  metered {25,50,75}% x voltage {none, pmu, pmu_mag, sm, sm_noisy}, 50% PV
-  noise axis          sm_noisy at 50% metered and 50% PV with a smart-meter gain error (maximum, read as 3 sigma)
-                      of 0.1, 0.2, 1 and 2%; with sm (0%) and sm_noisy (0.5%, the default) it spans
-                      0-2%. 0.1% and 0.5% are the IEC 61000-4-30 class A and S voltage limits (from memory)
-  (the base case pv50-m50-pmu belongs to the first two axes)
+79 configurations, each run on every grid of the list with run_jnlr.py:
+  matrix      PV {0,25,50,75,100}% of buildings x metered {25,50,75}% of loads
+              x voltage {none, pmu (|V| and angle), pmu_mag (|V|), sm (smart-meter |V|), sm_noisy (0.5% gain error)}
+              = 75, named pv<PV>-m<metered>-<voltage>, e.g. pv00-m25-sm
+  noise axis  sm_noisy at 50% PV and 50% metered with a smart-meter gain error (maximum, read as 3 sigma) of
+              0.1, 0.2, 1 and 2%; with sm (0%) and sm_noisy (0.5%, the default) it spans 0-2%.
+              0.1% and 0.5% are the IEC 61000-4-30 class A and S voltage limits (from memory)
 Arms B1, B2, B2i, R3a, R3b, R3c, R3o (R3e is left out: it matched R3a at the highest cost). R3c trains on |V| at
 every bus, R3o only on the observed readings (run_jnlr.py).
 PV levels and metered loads are nested (build_summer2.py, run_pobs.setup); voltage sources: run_pobs.py.
@@ -40,12 +40,13 @@ def data_dir(pv):
     return f"data-abl-pv{pv:02d}"
 
 
+def cfg(p, m, v):
+    return f"pv{p:02d}-m{m}-{v}"
+
+
 def configs():
-    """name -> (PV %, metered %, voltage source, smart-meter gain error % or None); PV axis, observability cells,
-    then the noise axis."""
-    acc = lambda v: SM_ACC if v == "sm_noisy" else None
-    c = {f"pv{p:02d}-m50-pmu": (p, 50, "pmu", None) for p in PV}
-    c.update({f"pv50-m{m}-{v}": (50, m, v, acc(v)) for m in METER for v in VOLT})
+    """name -> (PV %, metered %, voltage source, smart-meter gain error % or None): the matrix, then the noise axis."""
+    c = {cfg(p, m, v): (p, m, v, SM_ACC if v == "sm_noisy" else None) for p in PV for m in METER for v in VOLT}
     c.update({f"pv50-m50-sm_noisy-acc{a:g}": (50, 50, "sm_noisy", a) for a in ACC})
     return c
 

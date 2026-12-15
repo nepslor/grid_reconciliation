@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Ablation study (exp/run_ablation.py): builds the PV data folders, runs the 23 configurations on the 27 grids
+# Ablation study (exp/run_ablation.py): builds the PV data folders, runs the 79 configurations on the 27 grids
 # of exp/grids_strat.txt and writes exp/results9-abl/summary.md and its figures.
 # Usage: nohup ./scripts/run_ablation.sh [WORKERS] [THREADS] [run_jnlr.py args] > exp/run9-abl.log 2>&1 &
-#   (default 8 x 4; extra arguments go to every run, e.g. ./scripts/run_ablation.sh 8 4 --samples 100)
+#   (default 8 x 4; runs use ~1 core and up to ~3-4 GB, so prefer THREADS=2 and WORKERS = min(cores / 2,
+#   RAM in GB / 4); extra arguments go to every run, e.g. ./scripts/run_ablation.sh 16 2 --samples 100)
 # Resumable: rerun after an interruption; data folders and finished runs are kept. Each run logs to
 # exp/results9-abl/<config>/log_<grid>.txt.
 set -euo pipefail
