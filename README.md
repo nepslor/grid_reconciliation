@@ -62,6 +62,7 @@ PVWatts DC). Forecasters see the irradiance and temperature measured at a *diffe
 | `jax_pf.py`, `kkt_solver.py`, `run_jnlr.py` | the same setting with JNLR: exact projection with the `make_solver` algorithm, reverse-mode Jacobian, 2 iterations by default (R3e) and a `ManifoldMap` variant trained on voltage CRPS (R3c) |
 | `summarise.py`, `summarise_jnlr.py`, `prelim_scenario.py` | summaries (arms 0–2; partial-observability arms) and scenario diagnostics |
 | `assign_loads.py`, `check_capacity.py` | realistic loads (households per building, calibrated to the design peak, consistency check) and a capacity check of the grids under them (transformer and cable loading, voltages, 2023 and summer) |
+| `check_averaging.py` | stress test of the 15-minute averaging assumption: voltages averaged over one-minute fluctuations vs the power flow at average power, and vs single snapshots |
 | `select_grids.py`, `stations.py`, `run_many.py`, `summarise_grids.py` | cross-grid study: stratified sample of 27 consistent LV grids (3 per category, 15–45 loads; list in `grids_strat.txt`), weather stations per grid, a resumable multi-grid runner, statistics across grids |
 
 Reproduce the first study (four grids in parallel, repo loads, results in `exp/results6-jnlr/`):
