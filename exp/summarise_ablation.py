@@ -3,7 +3,8 @@
 Gain of arm x over base b on one grid = mean daily voltage CRPS difference / base mean, in % (negative = x better),
 as in summarise_grids.py. Within a configuration:
   B2 vs B2i   the copula's benefit (H1)          R3b vs R3a  full against diagonal weights (H1)
-  R3a vs B2   the linearised projection (H2)     R3c vs R3a, R3c vs B2, B2 vs B1
+  R3a vs B2   the linearised projection (H2)     R3c vs R3a, R3o vs R3a  the learned map (all-bus / observed-only
+  R3c vs R3o  what voltages at every bus add to the learned map         training targets), R3c vs B2, B2 vs B1
 Across configurations, paired by day: the value of voltage data, arm@(metered, source) vs arm@(metered, none) (H2).
 Diagnostic: mean pairwise correlation of the metered loads' honest P errors (rho_all, and rho_mid at midday).
 
@@ -23,8 +24,9 @@ from scipy.stats import binomtest
 
 from run_ablation import METER, PV, VOLT, configs
 
-COMP = [("B2", "B2i"), ("R3b", "R3a"), ("R3a", "B2"), ("R3c", "R3a"), ("R3c", "B2"), ("B2", "B1")]
-VARMS = ["R3a", "R3b", "R3c"]  # arms whose value of voltage data is reported
+COMP = [("B2", "B2i"), ("R3b", "R3a"), ("R3a", "B2"), ("R3c", "R3a"), ("R3o", "R3a"), ("R3c", "R3o"), ("R3c", "B2"),
+        ("B2", "B1")]
+VARMS = ["R3a", "R3b", "R3c", "R3o"]  # arms whose value of voltage data is reported
 # Categorical slots in fixed order (dataviz reference palette, validated for light mode); "none" is the gray baseline.
 SLOT = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac"]
 VCOL = {"pmu": SLOT[0], "pmu_mag": SLOT[1], "sm": SLOT[2], "sm_noisy": SLOT[3], "none": "#8a8a8a"}
@@ -146,7 +148,8 @@ def main():
     # ---- observability axis
     out += ["## Observability axis (50% PV): rows metered share, columns voltage source\n",
             "With no voltage data, R3a and R3b equal B2 by construction: the projection can meet every row exactly "
-            "(metered loads, and the unmetered loads at share x U), so the weights do not matter.\n"]
+            "(metered loads, and the unmetered loads at share x U), so the weights do not matter. R3o equals R3a "
+            "there: it has no voltages to train on.\n"]
     for x, b in COMP:
         tt = pd.DataFrame({v: {f"{m}%": cell(S(f"config == 'pv50-m{m}-{v}' and comp == '{x} vs {b}'"))
                                 for m in METER} for v in VOLT})
@@ -175,9 +178,9 @@ def main():
             Sr.append(stats(v))
         errline(a1, PV, Sr, SLOT[j], "os"[j], {"rho_all": "all steps", "rho_mid": "midday"}[col])
     style(a1, "Correlation of metered loads' P errors", "mean pairwise correlation")
-    for j, (x, b) in enumerate([("B2", "B2i"), ("R3b", "R3a"), ("R3a", "B2"), ("R3c", "R3a")]):
-        errline(a2, PV, [S(f"config == '{pv_cfg[p]}' and comp == '{x} vs {b}'") for p in PV], SLOT[j], "o^sv"[j],
-                f"{x} vs {b}", dx=(j - 1.5) * 1.2)
+    for j, (x, b) in enumerate([("B2", "B2i"), ("R3b", "R3a"), ("R3a", "B2"), ("R3c", "R3a"), ("R3o", "R3a")]):
+        errline(a2, PV, [S(f"config == '{pv_cfg[p]}' and comp == '{x} vs {b}'") for p in PV], SLOT[j], "o^svD"[j],
+                f"{x} vs {b}", dx=(j - 2) * 1.2)
     style(a2, "Gains against PV penetration")
     for ax in (a1, a2):
         ax.set_xlabel("PV penetration, % of buildings", color=INK2, fontsize=9)
@@ -193,16 +196,16 @@ def main():
         ax.set_xlabel("metered share, % of loads", color=INK2, fontsize=9)
         ax.set_xticks(METER)
 
-    fig, axs = plt.subplots(1, 3, figsize=(13, 3.8))
-    for ax, (x, b) in zip(axs, [("R3a", "B2"), ("R3c", "R3a"), ("R3b", "R3a")]):
+    fig, axs = plt.subplots(1, 4, figsize=(17, 3.8))
+    for ax, (x, b) in zip(axs, [("R3a", "B2"), ("R3c", "R3a"), ("R3o", "R3a"), ("R3b", "R3a")]):
         by_meter(ax, lambda v: f"{x} vs {b}", VOLT)
         style(ax, f"{x} vs {b}")
     axs[0].legend(frameon=False, fontsize=8, title="voltage data", title_fontsize=8)
     fig.tight_layout()
     fig.savefig(R / "fig_obs.png", dpi=150)
 
-    fig, axs = plt.subplots(1, 2, figsize=(9, 3.8))
-    for ax, arm in zip(axs, ["R3a", "R3c"]):
+    fig, axs = plt.subplots(1, 3, figsize=(13, 3.8))
+    for ax, arm in zip(axs, ["R3a", "R3c", "R3o"]):
         by_meter(ax, lambda v: f"{arm}: {v} vs none", [v for v in VOLT if v != "none"])
         style(ax, f"{arm}: value of voltage data (vs none)")
     axs[0].legend(frameon=False, fontsize=8, title="voltage data", title_fontsize=8)

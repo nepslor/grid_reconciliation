@@ -16,6 +16,9 @@ Arms (common random numbers; every arm ends with the exact numpy power flow for 
 For the ablation (run_ablation.py), --arms also accepts
   B2i  bottom-up as B2 with independent columns (no copula), to measure the copula's benefit
   R3b  as R3a with W = inverse of the full (Ledoit-Wolf) honest error covariance, per block (run_pobs.gains)
+  R3o  as R3c, trained only on the voltages the operator observes: the CRPS of |V| at the buses with voltage
+       data, against the readings (noisy ones for sm_noisy), also for early stopping. R3c instead assumes
+       historical |V| at every bus (e.g. a measurement campaign). With no voltage data R3o is R3a.
 and --voltage chooses the voltage data (run_pobs.setup): pmu (default), pmu_mag, sm, sm_noisy or none.
 Diagnostic per fold, in every row: mean pairwise correlation of the metered loads' honest P errors, over all
 steps (rho_all) and at midday, 09:00-16:00 UTC (rho_mid). crps_pmu is the CRPS at the buses with voltage data.
@@ -41,7 +44,7 @@ from run_arms3 import fit_honest, chol, qloss, QL, corr_lw
 from run_pobs import setup, expand, lin_rows, build_H, gains, VOLTAGE
 
 ARMS = ["B1", "B2", "R3a", "R3e", "R3c"]  # main study
-ALL_ARMS = ["B1", "B2", "B2i", "R3a", "R3b", "R3e", "R3c"]
+ALL_ARMS = ["B1", "B2", "B2i", "R3a", "R3b", "R3e", "R3c", "R3o"]
 MIDDAY = slice(36, 64)  # 09:00-16:00 UTC, as in prelim_scenario.py
 
 
@@ -83,7 +86,8 @@ class CRPSManifoldMap(ManifoldMap):
             self._pc = jax.jit(jax.vmap(self.coords, in_axes=(None, 0, 0)))
         return np.asarray(self._pc(self.params, jnp.asarray(feat), jnp.asarray(guess)))
 
-    def fit_crps(self, F, G, Y, tr, va, n_steps=1500, batch=16, n_samp=32, lr=1e-3, eval_every=100, log=None):
+    def fit_crps(self, F, G, Y, tr, va, n_steps=1500, batch=16, n_samp=32, lr=1e-3, eval_every=100, log=None,
+                 name="R3c"):
         """F: (N, S, feat), G: (N, S, latent) guesses, Y: (N, n) realisations; tr/va: instance indices."""
         F, G, Y = jnp.asarray(F), jnp.asarray(G), jnp.asarray(Y)
         dec = jax.vmap(jax.vmap(self.decoder))
@@ -124,7 +128,7 @@ class CRPSManifoldMap(ManifoldMap):
                     best, best_p = v, params
         self.params, self.key, self.loss_history = best_p, key, jnp.asarray(hist)
         if log:
-            log(f"    R3c: val CRPS (1e-4 pu) at R3a start {v0:.4f} -> best {best:.4f}")
+            log(f"    {name}: val CRPS (1e-4 pu) at R3a start {v0:.4f} -> best {best:.4f}")
         return best
 
 
@@ -161,6 +165,7 @@ def run_grid(g, Smp, seed, data_dir, meter_frac, pmu_level, fold_weeks, max_fold
     oth_b = np.setdiff1d(np.arange(vmd.shape[2] - 1), pmu_b)
     muO, sdO = O.mean(0), O.std(0) + 1e-12
     dec_v = lambda x: jnp.abs(J.voltages(x))[1:]
+    dec_o = lambda x: jnp.abs(J.voltages(x))[S["vbus"]]  # R3o: the observed buses only
     log = lambda s: print(s, flush=True)
     con_v, xz_v = jax.jit(jax.vmap(J.constraint)), jax.jit(jax.vmap(J.x_of_z))
     log(f"{g}: {m} metered of {L} loads, {u} unmetered; voltage {voltage} at {k} buses"
@@ -241,6 +246,11 @@ def run_grid(g, Smp, seed, data_dir, meter_frac, pmu_level, fold_weeks, max_fold
         if "R3c" in arms:
             net = CRPSManifoldMap(dec_v, Fb.shape[-1], 2 * L, Xlin.reshape(-1, 2 * L).std(0) + 1e-9, key=seed + fi)
             net.fit_crps(Fb, Xlin, Yb, tr, va, n_steps=n_steps, log=log)
+        net_o = None
+        if "R3o" in arms and k:
+            Yo = Od[hon["day"], steps, n_in:n_in + k]  # the |V| readings, as the operator has them
+            net_o = CRPSManifoldMap(dec_o, Fb.shape[-1], 2 * L, Xlin.reshape(-1, 2 * L).std(0) + 1e-9, key=seed + fi)
+            net_o.fit_crps(Fb, Xlin, Yo, tr, va, n_steps=n_steps, log=log, name="R3o")
         t1 = time.time()
         vtr = vmd[train_days][:, :, 1:]
         thr_lo, thr_hi = np.quantile(vtr.min(-1), 0.05), np.quantile(vtr.max(-1), 0.95)
@@ -272,8 +282,10 @@ def run_grid(g, Smp, seed, data_dir, meter_frac, pmu_level, fold_weeks, max_fold
                         if s % 24 == 0:
                             viol = max(viol, float(np.abs(np.asarray(con_v(jnp.asarray(zp))) / sdz[2 * m:D]).max()))
                         X = np.asarray(xz_v(jnp.asarray(zp)))
-                    else:
+                    elif arm == "R3c":
                         X = net.predict_coords(feats(Zq, yh, scale_blk[b], s), Xa)
+                    else:  # R3o
+                        X = Xa if net_o is None else net_o.predict_coords(feats(Zq, yh, scale_blk[b], s), Xa)
                     V = np.abs(f.solve(X[:, :L], X[:, L:], 1.0 + 0j, strict=False))[:, 1:]
                     feas = ~np.isnan(V).any(1)
                     V = V[feas]

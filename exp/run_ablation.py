@@ -4,14 +4,15 @@
   PV axis             pv{0,25,50,75,100}, 50% metered, PMU |V| and angle (pmu)
   observability axis  metered {25,50,75}% x voltage {none, pmu, pmu_mag, sm, sm_noisy}, 50% PV
   (the base case pv50-m50-pmu belongs to both axes)
-Arms B1, B2, B2i, R3a, R3b, R3c (R3e is left out: it matched R3a at the highest cost).
+Arms B1, B2, B2i, R3a, R3b, R3c, R3o (R3e is left out: it matched R3a at the highest cost). R3c trains on |V| at
+every bus, R3o only on the observed readings (run_jnlr.py).
 PV levels and metered loads are nested (build_summer2.py, run_pobs.setup); voltage sources: run_pobs.py.
 
 usage:
   python run_ablation.py list                                    # print the configurations
   python run_ablation.py build grids_strat.txt                   # data-abl-pv{00,25,50,75,100}/ (~10 s per grid)
   python run_ablation.py run grids_strat.txt --workers 8 --threads 4 [-- extra run_jnlr.py args]
-  python run_ablation.py run ... --only pv00,pv25                # a subset of configurations
+  python run_ablation.py run ... --only pv00-m50-pmu,pv50-m25-sm   # a subset of configurations
 Results: <out>/<config>/<grid>.parquet (default out results9-abl), one log per run next to it. Resumable:
 finished (config, grid) runs are skipped. Runs start with the largest grids, all configurations of a grid together.
 """
@@ -26,7 +27,7 @@ from run_many import HERE, grid_sizes, pool
 PV = [0, 25, 50, 75, 100]
 METER = [25, 50, 75]
 VOLT = ["none", "pmu", "pmu_mag", "sm", "sm_noisy"]
-ARMS = "B1,B2,B2i,R3a,R3b,R3c"
+ARMS = "B1,B2,B2i,R3a,R3b,R3c,R3o"
 DEFAULTS = ["--samples", "200", "--steps", "1000"]  # as results8-strat
 
 

@@ -65,7 +65,7 @@ PVWatts DC). Forecasters see the irradiance and temperature measured at a *diffe
 | `assign_loads.py`, `check_capacity.py` | realistic loads (households per building, calibrated to the design peak, consistency check) and a capacity check of the grids under them (transformer and cable loading, voltages, 2023 and summer) |
 | `check_averaging.py` | stress test of the 15-minute averaging assumption: voltages averaged over one-minute fluctuations vs the power flow at average power, and vs single snapshots |
 | `select_grids.py`, `stations.py`, `run_many.py`, `summarise_grids.py` | cross-grid study: stratified sample of 27 consistent LV grids (3 per category, 15–45 loads; list in `grids_strat.txt`), weather stations per grid, a resumable multi-grid runner, statistics across grids |
-| `run_ablation.py`, `summarise_ablation.py`, `nested.py` | ablation over PV penetration (0–100%) and observability (25/50/75% metered × voltage from none, PMU \|V\| and angle, PMU \|V\|, smart-meter \|V\|, noisy smart-meter \|V\|): 19 configurations on the 27 grids, arms B1, B2, B2i (no copula), R3a, R3b, R3c; nested PV and meter draws; gains against each level with CIs over grids |
+| `run_ablation.py`, `summarise_ablation.py`, `nested.py` | ablation over PV penetration (0–100%) and observability (25/50/75% metered × voltage from none, PMU \|V\| and angle, PMU \|V\|, smart-meter \|V\|, noisy smart-meter \|V\|): 19 configurations on the 27 grids, arms B1, B2, B2i (no copula), R3a, R3b, R3c, R3o (R3c trained on observed voltages only); nested PV and meter draws; gains against each level with CIs over grids |
 
 Reproduce the first study (four grids in parallel, repo loads, results in `exp/results6-jnlr/`):
 ```bash
