@@ -78,9 +78,11 @@ def fit_honest(Y, Yd, train_days, lo, rng, keep=False):
     crps = cs[:, None, None] * sig_h[None] * (zz * (2 * norm.cdf(zz) - 1) + 2 * norm.pdf(zz) - 1 / np.sqrt(np.pi))
     c = cs[crps.mean(1).argmin(0)]
     e_c = e - e.mean(0)  # centred: arm2s mean = yhat exactly
+    e_sd = e.std(0)
+    e_sd[e_sd == 0] = 1.0  # Leave constant residuals unscaled.
     extra = dict(Qh=np.concatenate(Qh), yh=np.concatenate(yh), day=np.concatenate(dd)) if keep else {}
     return dict(**extra, G=G, floor=floor, c=c, r=r, e_sorted=np.sort(e_c, 0), u_sorted=np.sort(u, 0),
-                L1s=chol(corr_lw(e / e.std(0))), L2s=chol(corr_lw(rank_normal(e))), L2q=chol(corr_lw(rank_normal(u))))
+                L1s=chol(corr_lw(e / e_sd)), L2s=chol(corr_lw(rank_normal(e))), L2q=chol(corr_lw(rank_normal(u))))
 
 
 def qloss(V, y, taus):

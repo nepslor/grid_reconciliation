@@ -39,6 +39,14 @@ from run_arms3 import fit_honest, chol, qloss, QL, EXT, corr_lw
 ARMS = ["B1", "B2", "R3a", "R3b"]
 
 
+def pmu_indices(topo, bus_ids, pmu_level):
+    """Return non-root PMU positions in the modelled feeder's bus order."""
+    sel = pd.read_csv(topo / "pmu_penetration_selection.csv")
+    selected = sel.loc[(sel.penetration_level == pmu_level) & ~sel.is_feeder_root.astype(bool), "bus"]
+    # The source selection can include the transformer's upstream bus, outside the LV model.
+    return np.flatnonzero(np.isin(bus_ids, selected.to_numpy()))
+
+
 def setup(g, data_dir, meter_frac, pmu_level, seed):
     d = np.load(EXT / data_dir / f"{g}.npz")
     info = pd.read_csv(EXT / data_dir / f"{g}_loads.csv")
@@ -50,10 +58,7 @@ def setup(g, data_dir, meter_frac, pmu_level, seed):
     rng = np.random.default_rng(seed)
     met = np.sort(rng.choice(L, int(round(meter_frac * L)), replace=False))
     unm = np.setdiff1d(np.arange(L), met)
-    sel = pd.read_csv(topo / "pmu_penetration_selection.csv")
-    sel = sel[(sel.penetration_level == pmu_level) & ~sel.is_feeder_root.astype(bool)]
-    idx = {b: i for i, b in enumerate(f.bus_ids)}
-    pmu = np.array(sorted(idx[b] for b in sel.bus))
+    pmu = pmu_indices(topo, f.bus_ids, pmu_level)
     V = d["vm"] * np.exp(1j * np.radians(d["va"]))
     s_bus = (P + 1j * Q) @ f.L / f.sn_mva
     I = np.conj(-s_bus[:, 1:] / V[:, 1:]) - f.y_sh[1:] * V[:, 1:]
@@ -103,7 +108,9 @@ def build_H(S):
 def gains(S, H, nO, r_blk, diag):
     """Weighted LS gain G (2L, rows) so that x = t @ G.T, for one 4-h block's honest residuals r_blk."""
     m, u, sh = len(S["met"]), len(S["unm"]), S["share"]
-    sd = r_blk.std(0) + 1e-12
+    sd = r_blk.std(0)
+    constant = (sd == 0).any()
+    sd += 1e-12
     # prior rows for each unmetered load: sd_i = share_i * sd_U / sqrt(sum share^2)
     sp = sh * sd[2 * m] / np.sqrt((sh ** 2).sum())
     sq = sh * sd[2 * m + 1] / np.sqrt((sh ** 2).sum())
@@ -115,7 +122,9 @@ def gains(S, H, nO, r_blk, diag):
         W[:nO, :nO] = np.linalg.inv(C)
     W[nO:, nO:] = np.diag(1 / np.r_[sp, sq] ** 2 + 0.0)
     A = H.T @ W @ H
-    return np.linalg.solve(A + 1e-12 * np.trace(A) / len(A) * np.eye(len(A)), H.T @ W)
+    # A constant meter's inverse variance would dominate a trace-based ridge on every load.
+    ridge = 1e-12 * A.diagonal() if constant else 1e-12 * np.trace(A) / len(A)
+    return np.linalg.solve(A + ridge * np.eye(len(A)), H.T @ W)
 
 
 def run_grid(g, Smp, seed, data_dir, meter_frac, pmu_level, fold_weeks, max_folds=None):

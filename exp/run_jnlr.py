@@ -184,7 +184,9 @@ def run_grid(g, Smp, seed, data_dir, meter_frac, pmu_level, fold_weeks, max_fold
         hon["tau_fine"] = emp_quantile(hon["u_sorted"], U_fine)  # fixed per fold
         r, blk_r = hon["r"], block_of(np.arange(len(hon["r"])) % SPD)
         sd_blk = np.stack([r[blk_r == b].std(0) for b in range(N_BLOCK)])
-        Lg = chol(corr_lw((r / sd_blk[blk_r])[:, :n_in]))
+        # Keep zero spread for sampling, but avoid dividing by zero in the standardised features.
+        scale_blk = np.where(sd_blk == 0, 1.0, sd_blk)
+        Lg = chol(corr_lw((r / scale_blk[blk_r])[:, :n_in]))
         G_a = [gains(S, H, nO, r[blk_r == b], True) for b in range(N_BLOCK)]
         # exact projection (R3e): same diagonal weights as R3a, standardised coordinates
         solvers = []
@@ -206,7 +208,7 @@ def run_grid(g, Smp, seed, data_dir, meter_frac, pmu_level, fold_weeks, max_fold
         for bb in range(N_BLOCK):
             ib = block_of(steps) == bb
             Xlin[ib] = Tb[ib] @ G_a[bb].T
-        Fb = feats(Zb, hon["yh"], sd_blk[block_of(steps)], steps)
+        Fb = feats(Zb, hon["yh"], scale_blk[block_of(steps)], steps)
         Yb = vmd[hon["day"], steps, 1:]
         va = np.where(np.isin(hon["day"], train_days[6::7]))[0]
         tr = np.setdiff1d(np.arange(N), va)
@@ -239,7 +241,7 @@ def run_grid(g, Smp, seed, data_dir, meter_frac, pmu_level, fold_weeks, max_fold
                             viol = max(viol, float(np.abs(np.asarray(con_v(jnp.asarray(zp))) / sdz[2 * m:D]).max()))
                         X = np.asarray(xz_v(jnp.asarray(zp)))
                     else:
-                        X = net.predict_coords(feats(Zq, yh, sd_blk[b], s), Xa)
+                        X = net.predict_coords(feats(Zq, yh, scale_blk[b], s), Xa)
                     V = np.abs(f.solve(X[:, :L], X[:, L:], 1.0 + 0j, strict=False))[:, 1:]
                     feas = ~np.isnan(V).any(1)
                     V = V[feas]

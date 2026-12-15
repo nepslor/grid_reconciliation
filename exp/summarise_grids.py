@@ -15,6 +15,8 @@ import numpy as np
 import pandas as pd
 from scipy.stats import binomtest, spearmanr
 
+from run_pobs import pmu_indices
+
 ap = argparse.ArgumentParser()
 ap.add_argument("results")
 ap.add_argument("--data", default="data-summer3")
@@ -35,9 +37,9 @@ for p in sorted(R.glob("LV__*.parquet")):
     arms = list(dict.fromkeys(df.arm))
     r = dict(grid=g, region=g.split("__")[1].split("-")[0], type=g.split("__")[1].split("-")[1],
              n_load=idx.n_load[g], n_bus=idx.n_bus[g], n_days=df.day.nunique())
-    sel = pd.read_csv(EXT / "data" / "grid_topology" / Path(*g.split("__")) / "pmu_penetration_selection.csv")
-    r["n_pmu"] = int(((sel.penetration_level == a.pmu_level) & ~sel.is_feeder_root.astype(bool)).sum())
+    topo = EXT / "data" / "grid_topology" / Path(*g.split("__"))
     d = np.load(EXT / a.data / f"{g}.npz")
+    r["n_pmu"] = len(pmu_indices(topo, d["bus_ids"], a.pmu_level))
     vm = d["vm"][:, 1:]
     r["v_sd"] = float(vm.std())
     r["v_range"] = float(vm.max() - vm.min())
