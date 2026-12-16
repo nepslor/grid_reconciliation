@@ -5,6 +5,8 @@ Arms (common random numbers; every arm ends with the exact numpy power flow for 
   B1   bottom-up, Gaussian marginals + LW correlation                      (as run_pobs)
   B2   bottom-up, QR marginals + Gaussian copula                           (as run_pobs)
   R3a  weighted LS projection, power flow linearised at the forecast mean  (as run_pobs)
+       W: inverse honest error variances per 4-h block; a noisy |V| reading (sm_noisy) adds the meter's
+       own error variance, known from its accuracy class, so its offset is not taken as exact
   R3e  the same weighted projection solved exactly on the nonlinear power-flow manifold with
        the algorithm of jnlr.reconcile.make_solver (kkt_solver.py: same Gauss-Newton/KKT iteration, reverse-mode
        Jacobian; standardised coordinates, so W = I and the damping is negligible)

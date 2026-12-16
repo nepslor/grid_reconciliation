@@ -97,7 +97,10 @@ def setup(g, data_dir, meter_frac, pmu_level, seed, voltage="pmu", sm_acc=0.005,
     share = info.annual_mwh.to_numpy()[unm]
     share = share / share.sum()
     # vbus: buses with voltage data; vang: angles too. "pmu" is the same array, kept for the code written for PMUs.
-    return dict(f=f, d=d, O=O, met=met, unm=unm, vbus=vbus, vang=vang, pmu=vbus, share=share, L=L,
+    # v_var: variance of a reading's own error (pu^2), known to the operator from the accuracy class: the gain
+    # error, sm_acc read as 3 sigma, and the rounding to sm_res. Zero for the exact sources.
+    v_var = (sm_acc / 3) ** 2 + sm_res ** 2 / 12 if voltage == "sm_noisy" else 0.0
+    return dict(f=f, d=d, O=O, met=met, unm=unm, vbus=vbus, vang=vang, pmu=vbus, share=share, L=L, v_var=v_var,
                 loss_frac=float(((S0.real - P.sum(1)) / np.abs(S0.real).clip(1e-6)).mean()))
 
 
@@ -137,24 +140,28 @@ def build_H(S):
 
 
 def gains(S, H, nO, r_blk, diag):
-    """Weighted LS gain G (2L, rows) so that x = t @ G.T, for one 4-h block's honest residuals r_blk."""
+    """Weighted LS gain G (2L, rows) so that x = t @ G.T, for one 4-h block's honest residuals r_blk.
+    A |V| reading's variance is its forecast's (the residual's) plus the meter's own error variance S["v_var"]:
+    the projection should not trust a reading more than the meter allows."""
     m, u, sh = len(S["met"]), len(S["unm"]), S["share"]
     sd = r_blk.std(0)
     constant = (sd == 0).any()
     sd += 1e-12
+    v_var = np.zeros(len(sd))
+    v_var[2 * m + 2:2 * m + 2 + len(S["vbus"])] = S.get("v_var", 0.0)
     # prior rows for each unmetered load: sd_i = share_i * sd_U / sqrt(sum share^2)
     sp = sh * sd[2 * m] / np.sqrt((sh ** 2).sum())
     sq = sh * sd[2 * m + 1] / np.sqrt((sh ** 2).sum())
     W = np.zeros((len(H), len(H)))
     if diag:
-        W[:nO, :nO] = np.diag(1 / sd ** 2)
+        W[:nO, :nO] = np.diag(1 / (sd ** 2 + v_var))
     else:
         # Shrink the correlation of the non-constant columns only; a constant column (zero spread) would
         # otherwise reach the shrinkage target through round-off. It keeps its diagonal weight, as in R3a.
         ok = r_blk.std(0) > 0
         Cz = np.eye(len(sd))
         Cz[np.ix_(ok, ok)] = LedoitWolf().fit(r_blk[:, ok] / sd[ok]).covariance_
-        W[:nO, :nO] = np.linalg.inv(Cz * np.outer(sd, sd))
+        W[:nO, :nO] = np.linalg.inv(Cz * np.outer(sd, sd) + np.diag(v_var))
     W[nO:, nO:] = np.diag(1 / np.r_[sp, sq] ** 2 + 0.0)
     A = H.T @ W @ H
     # A constant meter's inverse variance would dominate a trace-based ridge on every load.
