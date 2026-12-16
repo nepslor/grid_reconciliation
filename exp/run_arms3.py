@@ -27,7 +27,7 @@ from scipy.stats import norm
 from pf import RadialFeeder
 from run_arms import (SPD, N_BLOCK, load_grid, point_forecast, fit_uncertainty, emp_quantile, block_of,
                       crps_samples, energy_score, variogram_score)
-from run_arms2 import TAUS, feats, fit_qr, predict_qr, qf_eval, pit_randomised, corr_lw
+from run_arms2 import TAUS, feats, fit_qr, predict_qr, qf_eval, pit_randomised, corr_lw, solve
 
 EXT = Path(__file__).resolve().parent.parent
 ARMS = ["arm0", "arm1", "arm1s", "arm2s", "arm2qc", "oracle"]
@@ -68,8 +68,8 @@ def fit_honest(Y, Yd, train_days, lo, rng, keep=False):
         Xf = feats(Yd, pred_d, m["prof"])
         X.append(Xf.reshape(-1, D, Xf.shape[-1]))
     r, u, X = np.concatenate(r), np.concatenate(u), np.concatenate(X)
-    G = np.linalg.solve(np.einsum("ndf,ndg->dfg", X, X) + 1e-12 * np.eye(X.shape[2]),
-                        np.einsum("ndf,nd->df", X, np.abs(r))[..., None])[..., 0]
+    G = solve(np.einsum("ndf,ndg->dfg", X, X) + 1e-12 * np.eye(X.shape[2]),
+              np.einsum("ndf,nd->df", X, np.abs(r))[..., None])[..., 0]
     floor = 0.05 * np.abs(r).mean(0) + 1e-9
     sig_h = np.maximum(np.einsum("ndf,df->nd", X, G), floor) * np.sqrt(np.pi / 2)
     e = r / sig_h

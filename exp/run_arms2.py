@@ -45,11 +45,27 @@ def feats(Yd, days, prof):
     return X if E is None else np.concatenate([X, E], -1)
 
 
+def solve(A, b):
+    """np.linalg.solve over a batch of systems; a system that is exactly singular gets the minimum-norm least-squares
+    solution instead, the others are solved as by np.linalg.solve (same result when none is singular)."""
+    try:
+        return np.linalg.solve(A, b)
+    except np.linalg.LinAlgError:
+        Af, bf = A.reshape(-1, *A.shape[-2:]), b.reshape(-1, *b.shape[-2:])
+        out = np.empty(bf.shape)
+        for i in range(len(Af)):
+            try:
+                out[i] = np.linalg.solve(Af[i], bf[i])
+            except np.linalg.LinAlgError:
+                out[i] = np.linalg.lstsq(Af[i], bf[i], rcond=None)[0]
+        return out.reshape(b.shape)
+
+
 def qr_irls(X, Y, taus, it=60):
     """Batched IRLS for linear quantile regression. X: (D,N,F), Y: (D,N) -> (D,K,F)."""
     D, N, F = X.shape
     I = 1e-9 * np.eye(F)
-    B = np.linalg.solve(np.einsum("dnf,dng->dfg", X, X) + I, np.einsum("dnf,dn->df", X, Y)[..., None])[..., 0]
+    B = solve(np.einsum("dnf,dng->dfg", X, X) + I, np.einsum("dnf,dn->df", X, Y)[..., None])[..., 0]
     B = np.repeat(B[:, None], len(taus), 1)
     sc = np.maximum(np.abs(Y - np.einsum("dnf,df->dn", X, B[:, 0])).mean(1), 1e-6)[:, None, None]
     t = taus[None, :, None]
@@ -59,7 +75,7 @@ def qr_irls(X, Y, taus, it=60):
         W = np.where(R > 0, t, 1 - t) / np.maximum(np.abs(R), sc * max(1e-3, 0.5 ** (i / 4)))
         XtW = Xt[:, None] * W[:, :, None, :]  # (D,K,F,N); weighted normal equations via batched BLAS matmul
         A = XtW @ X[:, None] + I
-        B = np.linalg.solve(A, (XtW @ Y[:, None, :, None]))[..., 0]
+        B = solve(A, (XtW @ Y[:, None, :, None]))[..., 0]
     return B
 
 
@@ -68,13 +84,22 @@ def to_dnf(X):  # (nd,96,D,F) -> (D, nd*96, F)
 
 
 def fit_qr(Yd, days):
+    """Linear QR per column. A column whose 1% and 99% training quantiles coincide (e.g. a 0.1 V smart-meter reading
+    that barely moves) has every modelled quantile at that value: it gets the constant (intercept only), since its
+    lags and profile would repeat the intercept and leave the regression singular."""
     prof = Yd[days].mean(0)
     X = to_dnf(feats(Yd, days, prof))
     y = Yd[days].transpose(2, 0, 1).reshape(Yd.shape[2], -1)
     s = y.std(1) + 1e-9
     Xs = X.copy()
     Xs[..., 1:4] /= s[:, None, None]
-    return dict(prof=prof, s=s, B=qr_irls(Xs, y / s[:, None], TAUS))
+    q = np.quantile(y, [TAUS[0], TAUS[-1]], axis=1)
+    flat = q[0] == q[1]
+    B = np.zeros((len(y), len(TAUS), X.shape[-1]))
+    B[flat, :, 0] = (q[0, flat] / s[flat])[:, None]
+    if (~flat).any():
+        B[~flat] = qr_irls(Xs[~flat], y[~flat] / s[~flat, None], TAUS)
+    return dict(prof=prof, s=s, B=B)
 
 
 def predict_qr(m, Yd, days, lo):
@@ -125,8 +150,8 @@ def fit_honest(Y, Yd, train_days, lo, rng):
         X.append(feats(Yd, pred_d, m["prof"]).reshape(-1, D, 4 + N_BLOCK - 1))
     r, u, X = np.concatenate(r), np.concatenate(u), np.concatenate(X)
     # sigma(x): least squares of |r| on inputs, per column; E|r| = sigma*sqrt(2/pi) for a Gaussian
-    G = np.linalg.solve(np.einsum("ndf,ndg->dfg", X, X) + 1e-12 * np.eye(X.shape[2]),
-                        np.einsum("ndf,nd->df", X, np.abs(r))[..., None])[..., 0]
+    G = solve(np.einsum("ndf,ndg->dfg", X, X) + 1e-12 * np.eye(X.shape[2]),
+              np.einsum("ndf,nd->df", X, np.abs(r))[..., None])[..., 0]
     floor = 0.05 * np.abs(r).mean(0) + 1e-9
     sig_h = np.maximum(np.einsum("ndf,df->nd", X, G), floor) * np.sqrt(np.pi / 2)
     # scale factor per column by minimum-CRPS estimation (EMOS-style) on the honest residuals
