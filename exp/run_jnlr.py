@@ -146,8 +146,8 @@ def qf_eval_b(Qk, tau):
 
 
 def run_grid(g, Smp, seed, data_dir, meter_frac, pmu_level, fold_weeks, max_folds, n_it, n_steps, s_train, jac,
-             arms=ARMS, voltage="pmu", sm_acc=0.005, sm_res=0.1 / 230):
-    S = setup(g, data_dir, meter_frac, pmu_level, seed, voltage, sm_acc, sm_res)
+             arms=ARMS, voltage="pmu", sm_acc=0.005, sm_res=0.1 / 230, sm_rep=0):
+    S = setup(g, data_dir, meter_frac, pmu_level, seed, voltage, sm_acc, sm_res, sm_rep)
     J = JaxFeeder(S)
     f, O, L, d = S["f"], S["O"], S["L"], S["d"]
     m, k, u, sh, vang = len(S["met"]), len(S["vbus"]), len(S["unm"]), S["share"], S["vang"]
@@ -329,6 +329,7 @@ if __name__ == "__main__":
     ap.add_argument("--sm-acc", type=float, default=0.005,
                     help="smart-meter voltage: maximum gain error, fraction of the reading (3 sigma)")
     ap.add_argument("--sm-res", type=float, default=0.1 / 230, help="smart-meter voltage resolution, pu")
+    ap.add_argument("--sm-rep", type=int, default=0, help="sm_noisy: realization of the meters' gain errors")
     ap.add_argument("--out", default="results6-jnlr")
     a = ap.parse_args()
     arms = a.arms.split(",")
@@ -337,5 +338,6 @@ if __name__ == "__main__":
     out.mkdir(exist_ok=True)
     for g in a.grids:
         df = run_grid(g, a.samples, a.seed, a.data, a.meter_frac, a.pmu_level, a.fold_weeks, a.max_folds,
-                      a.n_it, a.steps, a.s_train, a.jac, arms, a.voltage, a.sm_acc, a.sm_res)
+                      a.n_it, a.steps, a.s_train, a.jac, arms, a.voltage, a.sm_acc, a.sm_res,
+                      a.sm_rep)
         df.to_parquet(out / f"{g}.parquet")

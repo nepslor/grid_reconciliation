@@ -59,13 +59,13 @@ PVWatts DC). Forecasters see the irradiance and temperature measured at a *diffe
 | `pf.py`, `validate_pf.py` | vectorised radial power flow (Z-bus fixed point), validated against the dataset's power flows |
 | `run_arms.py`, `run_arms2.py` | point forecasts, quantile regression (IRLS; a column whose 1% and 99% training quantiles coincide gets that constant), first arms on the March data |
 | `run_arms3.py` | full metering, summer: arms 0, 1, 1s, 2s, 2′c (re-centred QR + Gaussian copula), oracle |
-| `run_pobs.py` | partial observability: 50% meters, transformer P/Q, voltage data from PMUs at the repo's 20% buses (or none, PMU \|V\| only, smart-meter \|V\|, noisy smart-meter \|V\|); bottom-up (B1, B2) vs weighted projection (R3a linearised, R3b full covariance); a noisy reading's weight includes the meter's error variance |
+| `run_pobs.py` | partial observability: 50% meters, transformer P/Q, voltage data from PMUs at the repo's 20% buses (or none, PMU \|V\| only, smart-meter \|V\|, noisy smart-meter \|V\|, with a gain error drawn per grid and bus); bottom-up (B1, B2) vs weighted projection (R3a linearised, R3b full covariance); a noisy reading's weight includes the meter's error variance |
 | `jax_pf.py`, `kkt_solver.py`, `run_jnlr.py` | the same setting with JNLR, arms chosen with `--arms`: B1, B2, B2i (B2 without copula), R3a, R3b, R3e (exact projection with the `make_solver` algorithm, reverse-mode Jacobian, 2 iterations by default), R3c (a `ManifoldMap` variant trained on voltage CRPS at all buses) and R3o (R3c trained on the observed readings only) |
 | `summarise.py`, `summarise_jnlr.py`, `prelim_scenario.py` | summaries (arms 0–2; partial-observability arms) and scenario diagnostics |
 | `assign_loads.py`, `check_capacity.py` | realistic loads (households per building, calibrated to the design peak, consistency check) and a capacity check of the grids under them (transformer and cable loading, voltages, 2023 and summer) |
 | `check_averaging.py` | stress test of the 15-minute averaging assumption: voltages averaged over one-minute fluctuations vs the power flow at average power, and vs single snapshots |
 | `select_grids.py`, `stations.py`, `run_many.py`, `summarise_grids.py` | cross-grid study: stratified sample of 27 consistent LV grids (3 per category, 15–45 loads; list in `grids_strat.txt`), weather stations per grid, a resumable multi-grid runner, statistics across grids |
-| `run_ablation.py`, `summarise_ablation.py`, `nested.py` | ablation: full matrix of PV penetration (0, 25, 50, 75, 100%) × metered share (25/50/75%) × voltage data (none, PMU \|V\| and angle, PMU \|V\|, smart-meter \|V\|, noisy smart-meter \|V\|), plus smart-meter gain error 0–2% at 50% PV and 50% metered: 79 configurations on the 27 grids, arms B1, B2, B2i (no copula), R3a, R3b, R3c, R3o (R3c trained on observed voltages only); nested PV and meter draws; gains against each level with CIs over grids |
+| `run_ablation.py`, `summarise_ablation.py`, `nested.py` | ablation: full matrix of PV penetration (0, 25, 50, 75, 100%) × metered share (25/50/75%) × voltage data (none, PMU \|V\| and angle, PMU \|V\|, smart-meter \|V\|, noisy smart-meter \|V\|), plus smart-meter gain error 0–2% at 50% PV and 50% metered: 79 configurations on the 27 grids, each noisy one with 3 independent draws of the gain errors (`<config>-r<i>/`, averaged in the summary), arms B1, B2, B2i (no copula), R3a, R3b, R3c, R3o (R3c trained on observed voltages only); nested PV and meter draws; gains against each level with CIs over grids |
 
 Reproduce the first study (four grids in parallel, repo loads, results in `exp/results6-jnlr/`):
 ```bash
@@ -78,9 +78,10 @@ cd exp && nohup sh -c '../.venv/bin/python run_many.py grids_strat.txt --workers
 ../.venv/bin/python summarise_grids.py results8-strat
 ../.venv/bin/python summarise_grids.py results8-first
 ```
-Ablation (79 configurations × 27 grids, resumable; results, `summary.md` and figures in `exp/results9-abl/`). Each run
-uses about one core and up to ~3–4 GB, so use 2 threads per worker and workers = min(cores / 2, RAM in GB / 4);
-roughly 500 process-hours, about 1.3 days on 16 workers:
+Ablation (79 configurations × 27 grids, the 19 noisy-meter ones in 3 realizations: 3,159 runs, resumable; results,
+`summary.md` and figures in `exp/results9-abl/`). Each run uses about one core and up to ~3–4 GB, so use 2 threads
+per worker and workers = min(cores / 2, RAM in GB / 4); about 1,700 process-hours (the first full run took 1,116 h,
+37 h on 30 workers). Noisy-meter results in folders without `-r<i>` predate the per-grid seeding and are ignored:
 ```bash
 nohup ./scripts/run_ablation.sh 16 2 > exp/run9-abl.log 2>&1 &
 ```

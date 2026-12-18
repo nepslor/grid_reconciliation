@@ -28,12 +28,15 @@ Voltage source (setup's `voltage`, for the ablation; run_grid here supports only
   sm        |V| from the smart meters, at the buses of the metered loads (root bus excluded: fixed 1 pu)
   sm_noisy  as sm, with a fixed gain error per meter ~ N(0, (sm_acc/3)^2) (sm_acc = maximum error, read as a
             3-sigma bound) and the reading rounded to sm_res (pu). Random error is left out: it averages out
-            over a 15-minute mean of many readings, while a gain error does not.
+            over a 15-minute mean of many readings, while a gain error does not. The errors are drawn per bus from
+            a seed of the grid id and the realization sm_rep, so grids get independent draws; a meter keeps its
+            standard draw across metered shares, PV levels and accuracy levels, which only scale it.
   none      no voltage data: transformer P, Q and the metered loads only
 The metered loads are nested across --meter-frac: 0.5 keeps the main study's draw, other shares add or remove
 loads from it.
 """
 import argparse
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -60,7 +63,7 @@ def pmu_indices(topo, bus_ids, pmu_level):
     return np.flatnonzero(np.isin(bus_ids, selected.to_numpy()))
 
 
-def setup(g, data_dir, meter_frac, pmu_level, seed, voltage="pmu", sm_acc=0.005, sm_res=0.1 / 230):
+def setup(g, data_dir, meter_frac, pmu_level, seed, voltage="pmu", sm_acc=0.005, sm_res=0.1 / 230, sm_rep=0):
     d = np.load(EXT / data_dir / f"{g}.npz")
     info = pd.read_csv(EXT / data_dir / f"{g}_loads.csv")
     topo = EXT / "data" / "grid_topology" / Path(*g.split("__"))
@@ -86,8 +89,9 @@ def setup(g, data_dir, meter_frac, pmu_level, seed, voltage="pmu", sm_acc=0.005,
     vang = voltage == "pmu"
     vm_obs = d["vm"][:, vbus]
     if voltage == "sm_noisy":
-        nr = np.random.default_rng([seed, 2])
-        vm_obs = np.round(vm_obs * (1 + nr.normal(0, sm_acc / 3, len(vbus))) / sm_res) * sm_res
+        # one standard draw per bus of the grid, seeded by the grid id (independent across grids) and the realization
+        z = np.random.default_rng([zlib.crc32(g.encode()), seed, 2, sm_rep]).standard_normal(len(f.bus_ids))
+        vm_obs = np.round(vm_obs * (1 + sm_acc / 3 * z[vbus]) / sm_res) * sm_res
     V = d["vm"] * np.exp(1j * np.radians(d["va"]))
     s_bus = (P + 1j * Q) @ f.L / f.sn_mva
     I = np.conj(-s_bus[:, 1:] / V[:, 1:]) - f.y_sh[1:] * V[:, 1:]

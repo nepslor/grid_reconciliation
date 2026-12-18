@@ -8,7 +8,9 @@ as in summarise_grids.py. Within a configuration:
 Across configurations, paired by day: the value of voltage data, arm@(PV, metered, source) vs arm@(PV, metered, none)
 (H2). Diagnostic: mean pairwise correlation of the metered loads' honest P errors (rho_all; rho_mid at midday).
 Every comparison is reported over the whole matrix (PV x metered x voltage source); the noise axis gives the same
-against the smart-meter gain error, 0% (sm) to 2%, at 50% PV and 50% metered.
+against the smart-meter gain error, 0% (sm) to 2%, at 50% PV and 50% metered. sm_noisy configurations are read
+from their realization folders <config>-r<i>/ and averaged per grid and day; the gain of each realization is
+listed for the noise axis.
 
 usage: python summarise_ablation.py results9-abl   -> <results>/summary.md, gains.csv and
   fig_pv.png      H1 along PV (50% metered, PMU): error correlation and gains
@@ -28,7 +30,7 @@ import numpy as np
 import pandas as pd
 from scipy.stats import binomtest
 
-from run_ablation import ACC, METER, PV, SM_ACC, VOLT, cfg, configs
+from run_ablation import ACC, METER, PV, SM_ACC, VOLT, cfg, configs, rep_dirs
 
 COMP = [("B2", "B2i"), ("R3b", "R3a"), ("R3a", "B2"), ("R3c", "R3a"), ("R3o", "R3a"), ("R3c", "R3o"), ("R3c", "B2"),
         ("B2", "B1")]
@@ -44,19 +46,32 @@ rng = np.random.default_rng(0)
 
 
 def load(R):
-    """-> daily CRPS (config, grid, arm, day) Series, and per (config, grid, arm) cov90, rho_all, rho_mid."""
-    daily, side = [], []
-    for k in configs():
-        for p in sorted((R / k).glob("LV__*.parquet")):
-            df = pd.read_parquet(p, columns=["arm", "day", "fold", "crps_v", "cov90", "rho_all", "rho_mid"])
-            d = df.groupby(["arm", "day"]).crps_v.mean()
-            daily.append(pd.concat({(k, p.stem): d}, names=["config", "grid"]))
-            per_fold = df.groupby("fold")[["rho_all", "rho_mid"]].first().mean()
-            side.append(df.groupby("arm").cov90.mean().rename("cov90").to_frame()
-                        .assign(rho_all=per_fold.rho_all, rho_mid=per_fold.rho_mid, config=k, grid=p.stem))
+    """-> daily CRPS (config, grid, arm, day) Series, averaged over the realizations of sm_noisy configurations;
+    per (config, grid, arm) cov90, rho_all, rho_mid and the number of realizations; daily CRPS of each realization
+    (config, grid, rep, arm, day) for the sm_noisy configurations."""
+    daily, side, per_rep = [], [], []
+    for k, (_, _, v, _) in configs().items():
+        files = {}
+        for d in rep_dirs(R, k, v):
+            i = int(d.name.rsplit("-r", 1)[1]) if v == "sm_noisy" else 0  # the realization, from the folder name
+            for p in sorted(d.glob("LV__*.parquet")):
+                files.setdefault(p.stem, []).append((i, p))
+        for g, fs in files.items():
+            dd, sd = [], []
+            for i, p in fs:
+                df = pd.read_parquet(p, columns=["arm", "day", "fold", "crps_v", "cov90", "rho_all", "rho_mid"])
+                dd.append(df.groupby(["arm", "day"]).crps_v.mean())
+                per_fold = df.groupby("fold")[["rho_all", "rho_mid"]].first().mean()
+                sd.append(df.groupby("arm").cov90.mean().rename("cov90").to_frame()
+                          .assign(rho_all=per_fold.rho_all, rho_mid=per_fold.rho_mid))
+                if v == "sm_noisy":
+                    per_rep.append(pd.concat({(k, g, i): dd[-1]}, names=["config", "grid", "rep"]))
+            daily.append(pd.concat({(k, g): pd.concat(dd, axis=1).mean(1)}, names=["config", "grid"]))
+            side.append(pd.concat(sd).groupby(level="arm").mean().assign(config=k, grid=g, reps=len(fs)))
     if not daily:
         raise SystemExit(f"no results under {R}")
-    return pd.concat(daily), pd.concat(side).reset_index().set_index(["config", "grid", "arm"])
+    per_rep = pd.concat(per_rep) if per_rep else None
+    return pd.concat(daily), pd.concat(side).reset_index().set_index(["config", "grid", "arm"]), per_rep
 
 
 def gain(x, b):
@@ -125,7 +140,7 @@ def main():
     ap.add_argument("results")
     a = ap.parse_args()
     R = Path(a.results)
-    daily, side = load(R)
+    daily, side, per_rep = load(R)
     G = gains_table(daily)
     G.to_csv(R / "gains.csv", index=False)
     C = configs()
@@ -133,6 +148,9 @@ def main():
     S = lambda k, c: GS.get((k, c), stats([]))
     have = daily.index.droplevel(["arm", "day"]).unique()
     n_by = pd.Series([k for k, _ in have]).value_counts()
+    rr = side[side.reps.notna()].groupby(level="config").reps.agg(["min", "max"]).astype(int)
+    nrep = {k: (f"{r['min']}" if r["min"] == r["max"] else f"{r['min']}-{r['max']}") for k, r in rr.iterrows()
+            if C[k][2] == "sm_noisy"}
     rows_pm = [(p, m) for p in PV for m in METER]
     lab = lambda p, m: f"PV {p}%, m {m}%"
     out = [f"# Ablation summary: {R.name}\n",
@@ -141,7 +159,8 @@ def main():
            "## Runs\n", pd.DataFrame({"grids": n_by.reindex(list(C)).fillna(0).astype(int),
                                       "PV %": [C[k][0] for k in C], "metered %": [C[k][1] for k in C],
                                       "voltage": [C[k][2] for k in C],
-                                      "gain error %": [C[k][3] if C[k][3] is not None else "" for k in C]}
+                                      "gain error %": [C[k][3] if C[k][3] is not None else "" for k in C],
+                                      "realizations": [nrep.get(k, "") for k in C]}
                                      ).to_markdown(), ""]
 
     # ---- H1 along PV, and the error correlation over the matrix
@@ -186,8 +205,36 @@ def main():
         t[f"{e:g}%"] = row
     out += ["## Noise axis (50% PV, 50% metered, smart-meter |V|): rows maximum gain error per meter\n",
             "0% is the noise-free sm cell; the others add a fixed gain error per meter ~ N(0, (e/3)^2) and 0.1 V "
-            "resolution. 'vs none': the same arm without voltage data (value of the smart-meter voltages).\n",
+            "resolution, averaged over the realizations of the errors. 'vs none': the same arm without voltage data "
+            "(value of the smart-meter voltages).\n",
             pd.DataFrame(t).T.to_markdown(), ""]
+    if per_rep is not None:
+        ref_k = cfg(50, 50, "none")
+        ref = daily.loc[ref_k] if ref_k in configs_with else None
+
+        def rep_gain(k, i, x, b):
+            """Mean over grids of the gain of x over b (or over x without voltage data) in realization i."""
+            gs = []
+            for g in per_rep.loc[k].index.get_level_values("grid").unique():
+                d = per_rep.loc[(k, g)]
+                if i not in d.index.get_level_values("rep"):
+                    continue
+                d = d.loc[i]
+                if b != "none":
+                    gs.append(gain(d[x], d[b]))
+                elif ref is not None and g in ref.index.get_level_values("grid"):
+                    gs.append(gain(d[x], ref.loc[g][x].reindex(d[x].index)))
+            return np.mean(gs) if gs else np.nan
+
+        t = {}
+        for e, k in noise.items():
+            if e == 0 or k not in per_rep.index.get_level_values("config"):
+                continue
+            n_i = int(per_rep.loc[k].index.get_level_values("rep").max()) + 1
+            t[f"{e:g}%"] = {f"{x} vs {b}": " / ".join(f"{rep_gain(k, i, x, b):+.1f}" for i in range(n_i))
+                            for x, b in [("R3a", "none"), ("R3b", "none"), ("R3c", "none"), ("R3o", "R3a")]}
+        out += ["Mean gain over grids in each realization of the gain errors (realization 0 / 1 / ...): the spread "
+                "shows how much one draw of the meter errors moves the result.\n", pd.DataFrame(t).T.to_markdown(), ""]
 
     # ---- absolute scores
     order = [k for k in C if k in configs_with]
@@ -254,7 +301,7 @@ def main():
 
     xs = np.arange(len(noise))
     fig, (a1, a2) = plt.subplots(1, 2, figsize=(10, 3.8))
-    for j, arm in enumerate(["R3a", "R3c", "R3o"]):
+    for j, arm in enumerate(["R3a", "R3b", "R3c"]):  # R3o is in the right panel, on its own scale
         errline(a1, xs, [S(k, f"{arm}: {vname(e)} vs none") for e, k in noise.items()], SLOT[j], "o^s"[j], arm,
                 dx=(j - 1) * 0.08)
     style(a1, "Value of smart-meter voltages (vs none)")
