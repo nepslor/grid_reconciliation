@@ -24,6 +24,10 @@ For the ablation (run_ablation.py), --arms also accepts
 and --voltage chooses the voltage data (run_pobs.setup): pmu (default), pmu_mag, sm, sm_noisy or none.
 Diagnostic per fold, in every row: mean pairwise correlation of the metered loads' honest P errors, over all
 steps (rho_all) and at midday, 09:00-16:00 UTC (rho_mid). crps_pmu is the CRPS at the buses with voltage data.
+Load scores, from the same (feasible) samples as the voltages, against the true injections, in MW / Mvar:
+crps_p_met, crps_q_met (mean over the metered loads), crps_p_unm, crps_q_unm (mean over the unmetered loads) and
+crps_p_unm_tot (their total P). Every arm's voltages are the power flow of its load samples, so these show what
+reconciliation does to the loads themselves.
 """
 import argparse
 import time
@@ -154,6 +158,8 @@ def run_grid(g, Smp, seed, data_dir, meter_frac, pmu_level, fold_weeks, max_fold
     n_in = 2 * m + 2
     D = O.shape[1]
     vmd = d["vm"].reshape(-1, SPD, d["vm"].shape[1])
+    xd = np.concatenate([d["P"], d["Q"]], 1).reshape(-1, SPD, 2 * L)  # true injections of all loads, MW / Mvar
+    met_p, unm_p = S["met"], S["unm"]
     Od = O.reshape(-1, SPD, D)
     n_days = len(O) // SPD
     rng = np.random.default_rng(seed)
@@ -293,6 +299,9 @@ def run_grid(g, Smp, seed, data_dir, meter_frac, pmu_level, fold_weeks, max_fold
                     feas = ~np.isnan(V).any(1)
                     V = V[feas]
                     cr = crps_samples(V, v_true)
+                    x_true, Xf = xd[day, s], X[feas]
+                    cx = crps_samples(Xf, x_true)
+                    cx_tot = crps_samples(Xf[:, unm_p].sum(1, keepdims=True), x_true[unm_p].sum(keepdims=True))[0]
                     pit = (V < v_true).mean(0)
                     ql = qloss(V, v_true, QL)
                     rows.append(dict(
@@ -302,6 +311,8 @@ def run_grid(g, Smp, seed, data_dir, meter_frac, pmu_level, fold_weeks, max_fold
                         rmse_v=np.sqrt(((V.mean(0) - v_true) ** 2).mean()),
                         cov50=np.mean((pit > 0.25) & (pit < 0.75)), cov90=np.mean((pit > 0.05) & (pit < 0.95)),
                         ql01=ql[0], ql05=ql[1], ql95=ql[2], ql99=ql[3],
+                        crps_p_met=cx[met_p].mean(), crps_q_met=cx[L + met_p].mean(), crps_p_unm=cx[unm_p].mean(),
+                        crps_q_unm=cx[L + unm_p].mean(), crps_p_unm_tot=cx_tot,
                         p_event=(V.min(1) < thr_lo).mean(), event=float(v_true.min() < thr_lo),
                         p_over=(V.max(1) > thr_hi).mean(), over=float(v_true.max() > thr_hi),
                         rho_all=rho_all, rho_mid=rho_mid,
