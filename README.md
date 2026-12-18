@@ -78,10 +78,13 @@ cd exp && nohup sh -c '../.venv/bin/python run_many.py grids_strat.txt --workers
 ../.venv/bin/python summarise_grids.py results8-strat
 ../.venv/bin/python summarise_grids.py results8-first
 ```
+Results computed before 18 December 2026 standardised the learned maps' (R3c, R3o) inputs with statistics that
+included the test weeks; their R3c and R3o scores are superseded (the other arms never used test-week data).
 Ablation (79 configurations × 27 grids, the 19 noisy-meter ones in 3 realizations: 3,159 runs, resumable; results,
 `summary.md` and figures in `exp/results9-abl/`). Each run uses about one core and up to ~3–4 GB, so use 2 threads
 per worker and workers = min(cores / 2, RAM in GB / 4); about 1,700 process-hours (the first full run took 1,116 h,
-37 h on 30 workers). Noisy-meter results in folders without `-r<i>` predate the per-grid seeding and are ignored:
+37 h on 30 workers), about 57 h on 30 workers. Runs are skipped when their result exists, so move a result folder
+aside before rerunning it after a change to the method:
 ```bash
 nohup ./scripts/run_ablation.sh 16 2 > exp/run9-abl.log 2>&1 &
 ```

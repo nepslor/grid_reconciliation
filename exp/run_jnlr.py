@@ -165,7 +165,6 @@ def run_grid(g, Smp, seed, data_dir, meter_frac, pmu_level, fold_weeks, max_fold
     lin = lin_rows(S)
     pmu_b = S["vbus"] - 1  # buses with voltage data, in the non-root voltage vector
     oth_b = np.setdiff1d(np.arange(vmd.shape[2] - 1), pmu_b)
-    muO, sdO = O.mean(0), O.std(0) + 1e-12
     dec_v = lambda x: jnp.abs(J.voltages(x))[1:]
     dec_o = lambda x: jnp.abs(J.voltages(x))[S["vbus"]]  # R3o: the observed buses only
     log = lambda s: print(s, flush=True)
@@ -207,6 +206,8 @@ def run_grid(g, Smp, seed, data_dir, meter_frac, pmu_level, fold_weeks, max_fold
     for fi, test_days in enumerate(folds):
         t0 = time.time()
         train_days = [x for x in range(7, 7 + 7 * n_w) if x not in test_days]
+        # standardisation of the learned maps' context inputs (feats): training days only, never the test weeks
+        muO, sdO = Od[train_days].reshape(-1, D).mean(0), Od[train_days].reshape(-1, D).std(0) + 1e-12
         _, yhat_te = point_forecast(O, train_days, test_days)
         hon = fit_honest(O, Od, train_days, lo, rng, keep=True)
         hon["tau_fine"] = emp_quantile(hon["u_sorted"], U_fine)  # fixed per fold
